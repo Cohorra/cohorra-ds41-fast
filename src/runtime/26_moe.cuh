@@ -1,0 +1,2725 @@
+// src/runtime/26_moe.cuh — MoE sublayer execution and direct-MR W2 dispatch
+#ifndef DS41_TP4_RUNTIME_TU
+#error "src/runtime/26_moe.cuh must only be included from src/ds41_tp4_runtime.cu"
+#endif
+bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
+    const LayerWeights& lw,
+    int M, int H, int I_shared,
+    int a4_m_tile,
+    bool band_sh_inline,
+    const float* sh_ptr,
+    bool force_prefill_kernels,
+    bool use_discard,
+    int sm_count,
+    int overlap_sm_count,
+    float* d_local_q_base,
+    uint16_t* d_out_bf16_a,
+    uint16_t* d_out_bf16_b,
+    const ds41::prefill_p16l::W2DirectMrCdfp16Plan& plan,
+    std::string* err_out
+) {
+    using namespace ds41::pp_prof;
+    auto& profile = *ds41::prefill_p16l::cuda::BandProfile::current;
+    const int L = profile.layer;
+    const bool fast = a4_m_tile == 128 && lw.experts.inter_per_rank == 576 &&
+        ds41::prefill_p24a::env_w2_p24a_enabled();
+    const int B            = plan.num_bands;
+    const int tpb          = plan.tiles_per_band;
+    const int bcols        = plan.band_cols;
+    const int sub_nt       = plan.sub_nt;
+    const int q_rows       = plan.q_rows;
+    const size_t q_el      = plan.q_elems;
+    const size_t max_sl    = plan.max_slice_bytes;
+    const size_t r1_cb     = plan.r1_codes_bytes;
+    const size_t bmap_b    = plan.bmap_bytes;
+    const auto* ring_ds    = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
+
+    if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                    "p16l CDFP16 work_ctr memset", err_out)) {
+        return false;
+    }
+    int ctr_idx = 0;
+
+    struct Cdfp16TxPoisonGuard {
+        const std::function<void()>& poison;
+        bool armed = false;
+        ~Cdfp16TxPoisonGuard() { if (armed && poison) poison(); }
+    } cdf_poison_guard{comm_.poison_ring, false};
+
+    ScopeGuard reserve(profile.pp, L, Stage::kCommW2Rs, comm_stream_);
+    cdf_poison_guard.armed = true;
+    if (!comm_.w2_direct_mr_cdfp16_reserve_tx(
+            0, B, q_el, max_sl, r1_cb,
+            plan.pad_zero_start_elem, plan.pad_zero_count, d_local_q_base, comm_stream_) ||
+        !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "p16l tx_ev[0]", err_out)) {
+        if (err_out && err_out->empty()) *err_out = "Pass 16L Direct-MR CDFP-16 reserve_tx[0] failed";
+        return false;
+    }
+
+    reserve.stop();
+    // Match split Mode 4. The prearmed persisting limit alone sets no access window.
+    const auto pin = ds41::prefill_p24a::plan_p24a_l2_pin(
+        fast ? size_t(M) * sub_nt * 256 * sizeof(float) : 0, l2_persist_cur_bytes_,
+        l2_policy_max_win_bytes_, ds41::prefill_p24a::env_w2_p24a_l2pin_mb());
+    StreamL2PolicyGuard guard(stream_, d_moe_out_band_, pin.win_bytes, pin.pin_bytes, l2_policy_max_win_bytes_);
+    for (int b = 0; b < B; ++b) {
+        ScopeGuard wait(profile.pp, L, b ? Stage::kW2WaitTxN : Stage::kW2WaitTx0, stream_);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "p16l wait tx_ev", err_out)) {
+            return false;
+        }
+        wait.stop();
+        const int band_sm = (b == 0) ? sm_count : overlap_sm_count;
+        const bool is_fp32_tail = ds41::prefill_p16l::p16l_band_is_fp32(b, B);
+        const int p_cur = b % ds41::prefill_p16l::kP16lCyclicPlanes;
+        float* d_local_q_b = d_local_q_base + static_cast<size_t>(b) * q_el;
+        uint16_t* d_res16_p = comm_.w2_direct_mr_cdfp16_res16[p_cur];
+        uint16_t* d_ext16_p = comm_.w2_direct_mr_cdfp16_extra16[p_cur];
+        const int nt_begin = b * tpb;
+        const int nt_end   = nt_begin + tpb;
+        const uint32_t desc_idx = static_cast<uint32_t>(b);
+
+        for (int nt0 = nt_begin; nt0 < nt_end; nt0 += sub_nt) {
+            const int cur_nt = std::min(sub_nt, nt_end - nt0);
+            if (band_sh_inline) {
+                ScopeGuard shared(profile.pp, L, Stage::kW2Shared, stream_);
+                if (!check_cuda(launch_linear_fp8_prequant(
+                        d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_moe_out_band_, false,
+                        M, cur_nt * 256, I_shared, nt0 * 256, 0, stream_,
+                        1, 0, 0, cur_nt * 256, 0, 0, nullptr, nullptr, /*c_evict_last=*/true, force_prefill_kernels),
+                        "p16l CDFP16 inline shared_w2", err_out)) {
+                    return false;
+                }
+            }
+            ScopeGuard producer(profile.pp, L, Stage::kW2Routed, stream_);
+            uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
+            const bool use_tma_w2 = ds41::prefill_moe_tma::can_use_moe_tma_w2(
+                M, H, lw.experts.inter_per_rank, a4_m_tile, lw.experts.tma_w2_valid,
+                ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
+                reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
+            auto launch_w2 = [&](auto m_tag, auto disc_tag, auto mode_tag) {
+                constexpr int MT = decltype(m_tag)::value;
+                constexpr bool DISC = decltype(disc_tag)::value;
+                constexpr int MODE = decltype(mode_tag)::value;
+                if constexpr (MT == 128) {
+                    if (use_tma_w2 && ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, DISC, MODE>(
+                            d_moe_act_fp8_, d_moe_act_sc_, static_cast<size_t>(M) * kTopK,
+                            d_expert_rows_, d_pair_slot_, d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_tmaps, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            lw.experts.w2_stack_tmap, lw.experts.w2_stack_valid,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                            band_sm, H, nt0, cur_nt, bcols, b * bcols, band_sh_inline, cur_nt,
+                            ring_ds, desc_idx, q_rows,
+                            plan.split_m_a, plan.split_ma_sp, plan.split_mb_sp,
+                            max_sl, r1_cb, d_res16_p, d_ext16_p, nullptr, 0, 0, -1, stream_)) {
+                        return;
+                    }
+                    if (fast) {
+                        using Tx = ds41::prefill_p16l::cuda::BandTx<MODE == 2>;
+                        if (profile.pp.active() && !b && !nt0) ++profile.pp.gates().p24a_layers;
+                        rt_prefill_moe_w2_p24a_kernel<DISC, false, false, false, Tx>
+                            <<<band_sm, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                H, nt0, cur_nt, bcols, b * bcols, band_sh_inline, cur_nt,
+                                ring_ds, desc_idx, q_rows, plan.split_m_a, plan.split_ma_sp, plan.split_mb_sp,
+                                nullptr, 0, M, -1, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                                ds41::p37b::reuse_w2_weights(), Tx{max_sl, r1_cb, d_res16_p, d_ext16_p});
+                        return;
+                    }
+                }
+                constexpr size_t SMEM = (MT == 64) ? 49152u : 65536u;
+                rt_prefill_moe_w2_p16b_kernel<MT, false, true, DISC, MODE><<<band_sm, 512, SMEM, stream_>>>(
+                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                    H, nt0, cur_nt, bcols, b * bcols, band_sh_inline, cur_nt,
+                    ring_ds, desc_idx, q_rows,
+                    plan.split_m_a, plan.split_ma_sp, plan.split_mb_sp,
+                    max_sl, r1_cb, d_res16_p, d_ext16_p);
+            };
+            if (a4_m_tile == 64) {
+                if (is_fp32_tail) {
+                    if (use_discard) launch_w2(std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 1>{});
+                    else             launch_w2(std::integral_constant<int, 64>{}, std::false_type{}, std::integral_constant<int, 1>{});
+                } else {
+                    if (use_discard) launch_w2(std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 2>{});
+                    else             launch_w2(std::integral_constant<int, 64>{}, std::false_type{}, std::integral_constant<int, 2>{});
+                }
+            } else {
+                if (is_fp32_tail) {
+                    if (use_discard) launch_w2(std::integral_constant<int, 128>{}, std::true_type{}, std::integral_constant<int, 1>{});
+                    else             launch_w2(std::integral_constant<int, 128>{}, std::false_type{}, std::integral_constant<int, 1>{});
+                } else {
+                    if (use_discard) launch_w2(std::integral_constant<int, 128>{}, std::true_type{}, std::integral_constant<int, 2>{});
+                    else             launch_w2(std::integral_constant<int, 128>{}, std::false_type{}, std::integral_constant<int, 2>{});
+                }
+            }
+        }
+
+        if (!check_cuda(cudaGetLastError(), "p16l CDFP16 W2 producer launch", err_out)) {
+            return false;
+        }
+        if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "p16l w2_ev", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "p16l comm wait w2_ev", err_out)) {
+            return false;
+        }
+        ScopeGuard comm(profile.pp, L, Stage::kCommW2Rs, comm_stream_);
+        ++comm_seq_;
+        if (!comm_.w2_direct_mr_cdfp16_signal_tx(max_sl, comm_stream_, desc_idx)) {
+            if (err_out) *err_out = "Pass 16L Direct-MR CDFP-16 signal_tx failed";
+            return false;
+        }
+        if (b + 1 < B) {
+            float* d_local_q_next = d_local_q_base + static_cast<size_t>(b + 1) * q_el;
+            if (!comm_.w2_direct_mr_cdfp16_reserve_tx(
+                    b + 1, B, q_el, max_sl, r1_cb,
+                    plan.pad_zero_start_elem, plan.pad_zero_count, d_local_q_next, comm_stream_) ||
+                !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 1], comm_stream_), "p16l tx_ev[b+1]", err_out)) {
+                if (err_out && err_out->empty()) *err_out = "Pass 16L Direct-MR CDFP-16 reserve_tx failed";
+                return false;
+            }
+        }
+        const float* d_local_q_old = (b >= 2) ? (d_local_q_base + static_cast<size_t>(b - 2) * q_el) : nullptr;
+        if (!comm_.w2_direct_mr_cdfp16_wait_process(
+                b, B, d_local_q_b, d_local_q_old, d_out_bf16_a, d_out_bf16_b,
+                q_el, r1_cb, bmap_b, max_sl, H, bcols, plan.split_ma_sp, comm_stream_)) {
+            if (err_out) *err_out = "Pass 16L Direct-MR CDFP-16 wait_process failed";
+            return false;
+        }
+    }
+    if (!check_cuda(cudaGetLastError(), "run_w2_direct_mr_cdfp16_bands", err_out)) {
+        return false;
+    }
+    cdf_poison_guard.armed = false;
+    return true;
+}
+
+bool Ds41Tp4Runtime::run_moe_sublayer(
+    int layer_id,
+    int M,
+    const __nv_bfloat16* d_x_in,
+    float* d_moe_out,
+    std::string* err_out,
+    bool x_act_fp8_ready,
+    bool sp_active,
+    bool force_prefill_kernels,
+    bool skip_allreduce,
+    bool sp_cyclic4,
+    int c4_trim_off,
+    bool* wormhole_armed_out,
+    bool* wormhole_high_m_out,
+    bool direct_moe_ag_ready,
+    __nv_bfloat16* sp_sub_out_bf16_dst,
+    const std::function<bool(cudaStream_t)>* ar_overlap_fn,
+    bool* direct_mr_armed_out,
+    bool* direct_mr_use_rsag_out,
+    bool* wormhole_2wave_armed_out,
+    int activation_row, bool short_prompt_lpt, bool router_ready
+) {
+    if (wormhole_armed_out) *wormhole_armed_out = false;
+    if (wormhole_high_m_out) *wormhole_high_m_out = false;
+    if (direct_mr_armed_out) *direct_mr_armed_out = false;
+    if (direct_mr_use_rsag_out) *direct_mr_use_rsag_out = false;
+    if (wormhole_2wave_armed_out) *wormhole_2wave_armed_out = false;
+    __nv_bfloat16* const sp_bf16_dst =
+        (sp_sub_out_bf16_dst != nullptr) ? sp_sub_out_bf16_dst : d_sub_out_bf16_;
+    const LayerWeights& lw = weights_->layer(layer_id);
+    const int H = kHiddenSize;
+    // Local views only. Both streams consume the same row as the BF16 router.
+    auto* const d_act_fp8_ = this->d_act_fp8_ + static_cast<size_t>(activation_row) * H;
+    auto* const d_act_scale_ = this->d_act_scale_ + static_cast<size_t>(activation_row) * (H / 32);
+    const int R = weights_->rank();
+    const int I_rank = lw.experts.inter_per_rank;
+    const int I_shared = lw.shared_w1.rows;
+    // Capture the CSR producer and every consumer with the same layer address.
+    // No per-layer copy, reset, kernel argument or stream synchronization.
+    int32_t* const num_active = profile_experts_ && !sp_active && !force_prefill_kernels &&
+        M <= kDecodeGraphMaxM && layer_id >= 0 && layer_id < kNumLayers
+        ? reinterpret_cast<int32_t*>(d_tetris_eids_ + ds41::moe_tetris::kTetrisBufElems) + layer_id
+        : d_num_active_;
+    const int M_sp_stride = sp_active ? sp_stride(M) : M;
+    const int M_pad       = sp_active ? sp_pad(M) : M;
+    const int M_sp        = sp_active
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R, sp_ranks())
+                      : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
+        : M;
+    const size_t sp_ro    = (sp_active && !sp_cyclic4)
+        ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride))
+        : 0u;
+    auto finish_sp_moe_rs = [&]() -> bool {
+        if (sp_cyclic4) {
+            const unsigned int pb = static_cast<unsigned int>(
+                std::min<size_t>(96u, (static_cast<size_t>(M_pad) * static_cast<size_t>(H >> 2) + 255u) / 256u));
+            ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                ds41::cyclic4_ced::rt_cyclic4_pack_f32_rows_kernel<decltype(w)::value><<<pb, 256, 0, stream_>>>(
+                    d_moe_out, d_shared_out_, c4_trim_off, M, M_sp_stride, H);
+            });
+            if (!check_cuda(cudaGetLastError(), "finish_sp_moe_rs cyclic4 pack launch", err_out)) {
+                return false;
+            }
+            return run_sp_reducescatter_f32_to_bf16(
+                d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
+        }
+        if (M_pad > M) {
+            if (!check_cuda(cudaMemsetAsync(
+                    d_moe_out + static_cast<size_t>(M) * H, 0,
+                    static_cast<size_t>(M_pad - M) * H * sizeof(float), stream_),
+                    "finish_sp_moe_rs pad memset", err_out)) {
+                return false;
+            }
+        }
+        return run_sp_reducescatter_f32_to_bf16(
+            d_moe_out, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
+    };
+
+    auto prof_start = [&]() {
+        if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+    };
+    auto prof_end = [&](double& dst) {
+        if (op_prof_) {
+            cudaEventRecord(prof_ev1_, stream_);
+            cudaEventSynchronize(prof_ev1_);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+            dst += static_cast<double>(ms);
+        }
+    };
+
+    const bool run_shared = (!lw.shared_replicated) || (weights_->rank() == 0);
+    const bool tc_dec     = env_tc_decode_gemv();
+    // DS41_FORCE_PREFILL_FAST: the prefill class keeps its shared expert and router kernels, and takes
+    // the decode schedule around them. The routed P13C, LPT and Wormhole kernels give the same bits.
+    const bool prefill_fast = ds41::force_prefill_fast::moe_on(
+        ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active);
+    const bool decode_schedule = !force_prefill_kernels || prefill_fast;
+    // DS41_DECODE_M192_FAST: decode passes of 129..192 rows keep the kernels and the schedule of 128.
+    namespace m192 = ds41::m192_fast;
+    const int  sh_max_m   = m192::max_m(m192_on(m192::kSharedSide, M, force_prefill_kernels, sp_active));
+    const bool router192  = m192_on(m192::kRouter, M, force_prefill_kernels, sp_active);
+    const bool wide_sh    = decode_schedule && (M <= sh_max_m) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
+    const bool can_fuse_sh_dec_outer =
+        (M >= 1 && M <= sh_max_m) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
+        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+    const bool p12_sh_w2_outer =
+        can_fuse_sh_dec_outer && env_decode_fused() && (!force_prefill_kernels) &&
+        ((H & 15) == 0) && (lw.shared_w2.cols == I_shared) &&
+        ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+    // Decide P24B before scheduling the shared producer. A disabled Direct-MR
+    // path, incompatible band width or MAX_M cap must retain the P13C cutoff.
+    const bool use_w2_opt = (M >= 129) && env_prefill_opt_enabled();
+    const bool use_w2_p13e = use_w2_opt && env_prefill_w2_p13e();
+    const bool sp_w2_overlap_env = sp_active && []() noexcept -> bool {
+        const char* e = std::getenv("DS41_SP_W2_OVERLAP");
+        if (!e || e[0] == '\0') return true;
+        return std::atoi(e) != 0;
+    }();
+    // Both Block-SP and Cyclic-4 SP use the same slot-5 TX plan.
+    const bool can_sp_w2_direct_mr =
+        sp_active && sp_w2_overlap_env && comm_.sp_w2_overlap_enabled &&
+        (comm_stream_ != nullptr) && use_w2_p13e &&
+        ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+        comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+        static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+        static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+        static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+        d_moe_out_band_ != nullptr;
+    const auto direct_mr_plan =
+        can_sp_w2_direct_mr
+            ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                  M, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                  ds41::prefill_p16b::env_w2_direct_mr_bands(),
+                  sp_cyclic4 ? c4_trim_off : -1, sp_ranks())
+            : ds41::prefill_p16b::W2DirectMrBandPlan{};
+    const bool use_ced_w2_p24b =
+        sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
+        ds41::ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(
+            M, H, I_rank, direct_mr_plan.band_cols, cfg_.max_batch_tokens,
+            ds41::ced_w2_p24b::env_ced_w2_p24b(),
+            ds41::ced_w2_p24b::env_ced_w2_p24b_min_m(),
+            ds41::ced_w2_p24b::env_ced_w2_p24b_max_m());
+    int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks());
+    if (use_ced_w2_p24b) {
+        p13c_max_m = 0;
+    } else if (sp_cyclic4 && !ds41::ced_w2_p24b::env_ced_w2_p24b() &&
+        ds41::ced_w2_p18b::env_ced_w2_stream_p18b() && env_prefill_opt_enabled() &&
+        ds41::prefill_p16b::env_w2_direct_mr_tx() && comm_.w2_direct_mr_enabled &&
+        (I_rank == 576) && ((H & 255) == 0) && (d_moe_sparse_ei_ != nullptr) && (d_shared_out_ != nullptr)) {
+        const int p18b_min_m = ds41::ced_w2_p18b::env_ced_w2_stream_min_m();
+        if (p18b_min_m > 1 && p13c_max_m >= p18b_min_m) {
+            p13c_max_m = p18b_min_m - 1;
+        }
+    }
+    // The width rules are in ds41_moe_w2_geom.hpp. 768 (world_size 3) has the one-wave LPT and C1 kernels, the
+    // tiled P24D and P24A where tiled_pass() allows them, and p13c at every other M. The wormhole and the
+    // other prefill band kernels are built for 576.
+    const bool tiled_768 = ds41::moe_w2::tiled_pass(
+        I_rank, H, M, p13c_max_m, direct_mr_plan.valid, tile_moe_ready_);
+    const bool use_p13c_decode_moe_pre =
+        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt(), tiled_768);
+    const bool lpt_width_ok = ds41::moe_w2::lpt_width(I_rank);
+    // Pass 16F/17D: Persistent LPT-Sorted Hybrid MoE Decode (`DS41_DECODE_MOE_LPT=1`, M = 4..96) +
+    // Pass 17D-B Wave-Major LPT-1K + 2-Wave Wormhole (`2560+2560` M=9..32, optional `4096+1024` M=6..8)!
+    const bool profile_separately = ds41::decode_moe_lpt::profile_lpt_separately(
+        op_prof_ != nullptr, weights_->world_size());
+    const bool extend_lpt = lpt_width_ok && short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
+        short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
+    const bool lpt_shape_ok =
+        ds41::moe_w2::lpt_pass(I_rank, H, use_p13c_decode_moe_pre, decode_schedule, sp_active) &&
+        (d_moe_lpt_state_ != nullptr);
+    // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
+    // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
+    // Every term here must be the same on all ranks: it picks the wire protocol.
+    const bool stripe_rows = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+    const int lpt_wh_w0_cols = (stripe_rows && (!c1_moe_pdl_redasync_ || lw.shared_replicated))
+        ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
+    const bool two_wave_ready =
+        (lpt_wh_w0_cols > 0) && (H == ds41::comm::kRingWormholeHiddenSize) &&
+        tp_policy_.wormhole && ds41::moe_w2::wormhole_width(I_rank) &&
+        comm_.lpt_wormhole_2wave_enabled &&
+        comm_.wormhole_high_m_rsag_enabled &&
+        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
+        (comm_.direct_mr_ring_dev_state != nullptr) &&
+        static_cast<bool>(comm_.wormhole_2wave_finish_allreduce_f32) &&
+        (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue)) &&
+        (d_wormhole_wave_sync_ != nullptr) &&
+        (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
+    // DS41_DECODE_M64_FAST bit 8: 33..64 decode rows take LPT too, but only with two waves. Without
+    // them, for extended prompts and for the prefill class, the path is the one of the bit being off.
+    // Width 768 never has two waves. There one Direct-MR wave is enough.
+    const bool one_wave_rows64 = ds41::moe_w2::one_wave_only(I_rank) && comm_.decode_direct_mr_enabled &&
+        ds41::decode_moe_lpt::decode_direct_mr_enabled();
+    const bool lpt_rows64 = lpt_shape_ok && (two_wave_ready || one_wave_rows64) && !extend_lpt && !force_prefill_kernels &&
+        ds41::m32_fast::moe_two_wave64_on(ds41::m32_fast::mask(), M) &&
+        ds41::decode_moe_lpt::decode_moe_lpt_env_default();
+    const bool use_decode_moe_lpt_pre =
+        lpt_shape_ok && (extend_lpt || lpt_rows64 || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M));
+    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
+        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately, lpt_rows64};
+    const bool use_lpt_wormhole_2w = two_wave_ready && lpt_dispatch.allow_two_wave(lpt_wh_w0_cols);
+    // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..192, 0-ULP, CUDA-Graph safe!).
+    // Pass 17D-B: Yields to Wave-Major LPT-1K + 2-Wave Wormhole when `use_lpt_wormhole_2w` is active!
+    const bool wh_w2_high_m = (M > ds41::comm::kRingWormholeLowMMaxM);
+    static const bool ttft_lpt_pair = ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"));
+    const bool use_wormhole_w2 =
+        !p36a::prefer_prompt_lpt_pair(extend_lpt, use_decode_moe_lpt_pre, ttft_lpt_pair) &&
+        (!use_lpt_wormhole_2w) &&
+        decode_schedule && (!sp_active) &&
+        use_p13c_decode_moe_pre && ds41::moe_w2::wormhole_width(I_rank) && (H == ds41::comm::kRingWormholeHiddenSize) &&
+        tp_policy_.wormhole &&
+        comm_.wormhole_roce_enabled &&
+        (comm_.wormhole_ring_ctrl_dev != nullptr) &&
+        (comm_.wormhole_ring_dev_state != nullptr) &&
+        static_cast<bool>(comm_.wormhole_begin_op) &&
+        static_cast<bool>(comm_.wormhole_finish_allreduce_f32) &&
+        (!skip_allreduce || static_cast<bool>(comm_.wormhole_finish_fused_mhc_epilogue)) &&
+        (d_wormhole_wave_sync_ != nullptr) &&
+        (M >= 1) &&
+        (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
+        ((!wh_w2_high_m && env_wormhole_low_m()) ||
+         (wh_w2_high_m && comm_.wormhole_high_m_rsag_enabled && M <= ds41::comm::kRingWormholeHighMMaxM));
+    // Four-wave Wormhole retains its native W2. Only the W1W3 producer changes there.
+    const auto c1_opts = ds41::c1::options();
+    // P13C normally owns M=1..3. Honor explicit LPT disable, mode and split
+    // overrides when running C1 kernels on short tails (Direct-MR 1-Wave enabled).
+    const bool c1_short = M < ds41::decode_moe_lpt::kLptMinM && c1_opts.any() &&
+        use_p13c_decode_moe_pre && lpt_width_ok && !force_prefill_kernels && !sp_active && d_moe_lpt_state_ &&
+        ds41::decode_moe_lpt::decode_moe_lpt_env_default() &&
+        ds41::c1::supports(M, H, I_rank, wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled(),
+                           ds41::decode_moe_lpt::select_decode_moe_lpt_width_mode(M, I_rank), 0);
+    const bool use_lpt_pair = lpt_dispatch.use_pair(c1_short, use_wormhole_w2);
+    // DS41_TP3_MOE_2WAVE_AR: the lock-free LPT pair of width 768 sends its output in two waves over the triangle.
+    // It picks the wire protocol, so every term is the same on all ranks.
+    const bool use_mesh3_2wave = tp3_moe_2wave_ && ds41::tp3_moe_2wave::rows_ok(M) && use_lpt_pair && !use_lpt_wormhole_2w &&
+        I_rank == ds41::moe_w2::kTp3InterPerRank && H == ds41::tp3_moe_2wave::kHidden &&
+        lpt_dispatch.allow_two_wave(ds41::tp3_moe_2wave::kW0Cols) &&
+        (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue));
+
+    // Helper: Launch Shared W2 only (reused by both launch_shared_expert_on and Pass 15S RIDES co-schedule)
+    auto launch_shared_w2_only_on = [&](cudaStream_t sh_stream) {
+        const bool p12_sh_w2_ok = p12_sh_w2_outer;
+        if (p12_sh_w2_ok && !sp_active && z2b_bridge_ &&
+            z2b_bridge_->try_launch_shared_w2(
+                layer_id, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_,
+                M, H, I_shared, sh_stream, {},
+                ds41::decode_fused::decode_pdl_enabled(M),
+                ds41::decode_fused::decode_tide_enabled())) {
+            // Z2B writes the same shared output and joins through ev_shared_done_.
+            return cudaGetLastError();
+        } else if (p12_sh_w2_ok) {
+            return ds41::decode_fused::launch_shared_w2_p12(
+                d_shared_act_fp8_, d_shared_act_sc_,
+                lw.shared_w2.weight, lw.shared_w2.scale,
+                d_shared_out_, M, H, I_shared, 0, lw.shared_w2.cols, sh_stream);
+        } else {
+            return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
+                                              M, H, I_shared, 0, 0, sh_stream,
+                                              1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+        }
+    };
+
+    // Up to how many rows the shared expert takes the P12 W1/W3 kernel when it runs alone.
+    int sh_p12_max_m = ds41::decode_fused::kSharedW1W3P12MaxM;
+
+    // Helper: Launch Shared Expert on any stream using zero-alias scratch (never clobbers d_act_fp8_!)
+    auto launch_shared_expert_on = [&](cudaStream_t sh_stream) -> cudaError_t {
+        cudaError_t serr = cudaSuccess;
+        // The prefill class takes the prefill W1/W3 kernel at every row count. A single prompt is
+        // trimmed to <= 128 rows in the last two layers and a batch is not, so a row-count switch
+        // here would give the same row other bits alone than in a batch.
+        const bool can_fuse_sh_dec = can_fuse_sh_dec_outer && !force_prefill_kernels;
+        if (can_fuse_sh_dec) {
+            const bool p12_sh_w1w3_ok =
+                env_decode_fused() && (!force_prefill_kernels) &&
+                (M <= sh_p12_max_m) && ((H % 512) == 0) &&
+                (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr);
+            if (p12_sh_w1w3_ok) {
+                serr = ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_sh_p12_scratch_, d_sh_p12_ctr_,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream);
+                if (serr != cudaSuccess) return serr;
+            } else if (M <= 16) {
+                rt_shared_w1w3_swiglu_quant_decode_kernel<1><<<dim3((I_shared + 31) / 32, 1), 128, 0, sh_stream>>>(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+            } else {
+                rt_shared_w1w3_swiglu_quant_decode_kernel<2><<<dim3((I_shared + 31) / 32, (M + 31) / 32), 128, 0, sh_stream>>>(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+            }
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            return launch_shared_w2_only_on(sh_stream);
+        } else if ((I_shared & 63) == 0 && (H & 63) == 0 &&
+                   ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
+            const bool p13d_sh_ok =
+                env_prefill_attn_opt() && (M > 128 || force_prefill_kernels) &&
+                (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+                (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
+                   reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
+            if (p13d_sh_ok) {
+                ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream,
+                    /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
+            } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
+                       (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+                       ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(lw.shared_w1.scale) & 3u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(lw.shared_w3.scale) & 3u) == 0u)) {
+                dim3 sgrid((I_shared + 63) / 64, (M + 63) / 64);
+                rt_prefill_shared_w1w3_64x64_k128_kernel<<<sgrid, 256, 0, sh_stream>>>(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+            } else {
+                dim3 sgrid((I_shared + 63) / 64, (M + 127) / 128);
+                rt_shared_w1w3_swiglu_quant_kernel<<<sgrid, 256, 0, sh_stream>>>(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+            }
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
+                                              M, H, I_shared, 0, 0, sh_stream,
+                                              1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+        } else {
+            serr = launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
+                                              M, I_shared, H, 0, 0, sh_stream);
+            if (serr != cudaSuccess) return serr;
+            serr = launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
+                                              M, I_shared, H, 0, 0, sh_stream);
+            if (serr != cudaSuccess) return serr;
+            const int tot_s = M * I_shared;
+            rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, sh_stream>>>(
+                d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            return launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
+                                     M, H, I_shared, 0, 0, sh_stream);
+        }
+    };
+
+    auto launch_shared_async = [&](bool w2_only) {
+        if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record shared input", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait shared input", err_out)) return false;
+        aux_stream_used_ = true;
+        const cudaError_t serr = w2_only ? launch_shared_w2_only_on(s_aux_) : launch_shared_expert_on(s_aux_);
+        if (!check_cuda(serr, "launch shared async", err_out)) return false;
+        return check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record shared W2", err_out);
+    };
+
+    // Never rely on concurrent kernel residency for forward progress. This
+    // dependency covers split and fused LPT, P13C and both four-wave Wormhole layouts.
+    auto finish_shared = [&]() {
+        if (wide_sh) {
+            return check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out);
+        }
+        if (run_shared) {
+            return check_cuda(launch_shared_expert_on(stream_), "launch shared expert", err_out);
+        }
+        return true;
+    };
+
+    // v0.7 Native Vision: compute vl_bias_active BEFORE fused shared+router eligibility so
+    // neither RIDES nor BINV co-scheduled routers silently bypass `bias_vl`!
+    const bool vl_bias_active =
+        vis_chunk_active_ && (d_vis_row_mask_ != nullptr) && lw.ffn_gate_bias_vl.valid();
+
+    // Pass 15S RIDES: Co-schedule shared_w1w3 (144C) + router_gemv (96C) = 240 CTAs (5.00x48 SMs!)
+    // in ONE PDL grid on stream_ for M = 1..6 (0 register spill: -0.240 ms @ M=1, -0.149 ms @ M=6!),
+    // then overlap shared_w2 (Z2B ODD_P) on s_aux_ with MoE W1W3! (M = 7..16 uses s_aux_ + RIDES96C.)
+    const bool use_rides_sh_router =
+        !vl_bias_active &&
+        ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
+        (env_batch_invariant_exact() == 0) && !sp_active && !force_prefill_kernels &&
+        wide_sh && run_shared && can_fuse_sh_dec_outer && (M >= 1 && M <= 6) &&
+        ((H % 512) == 0) && (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
+        (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+        (((reinterpret_cast<uintptr_t>(d_x_in) |
+           reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
+
+    // Pass 17E: BINV=1 Exact 192-CTA Co-Scheduled Router (48C ascending-K BF16-TC +
+    // last-CTA TopK-6/CSR) + Shared W1W3 (144C MXFP8 SwiGLU+Quant) = 4.00x48 SMs
+    // in ONE PDL grid on stream_ for M = 1..16 (0-ULP bit-identical to M=1 BINV=1!),
+    // then overlap shared_w2 on s_aux_ with router CSR and any standalone W1W3.
+    const bool binv_cosched_sh_router_ok =
+        !vl_bias_active &&
+        ds41::decode_fused::binv_cosched_router_shared_enabled() && env_decode_fused() &&
+        env_tc_decode_gemv() && (env_batch_invariant_exact() > 0) &&
+        !sp_active && !force_prefill_kernels &&
+        wide_sh && run_shared && can_fuse_sh_dec_outer &&
+        ds41::decode_fused::compute_binv_cosched_grid(M, I_shared, H).valid &&
+        (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
+        (d_moe_work_ctr_ != nullptr) &&
+        (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+        (((reinterpret_cast<uintptr_t>(d_x_in) |
+           reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
+
+    // DS41_TP3_ROUTER_RANK2: rank 2 routes for all three ranks. It takes the place of the co-scheduled grid
+    // above and of nothing else, so the router bits are the same. The pass has one more exchange than without
+    // it, therefore the test uses only what is equal on all ranks. Init checked the rest for every layer. A
+    // rank that cannot follow now must stop: on its own path it would leave the others waiting.
+    namespace rr = ds41::tp3_rank2;
+    const bool use_rank2_router =
+        rr::router_pass(tp3_router_rank2_rows_, M, sp_active, force_prefill_kernels, vl_bias_active) &&
+        env_tc_decode_gemv() && (env_batch_invariant_exact() > 0);
+    if (use_rank2_router && !binv_cosched_sh_router_ok) {
+        if (err_out) *err_out = "DS41_TP3_ROUTER_RANK2: layer " + std::to_string(layer_id) + " cannot take the router of rank 2";
+        return false;
+    }
+    const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;
+    // Its shared expert keeps the P12 kernel at 25..32 rows too: 192 CTAs at width 768, one wave on the 48 SMs. This is
+    // what bench_tp3_router_shared_gpu compares with the co-scheduled grid and times.
+    if (use_rank2_router) sh_p12_max_m = rr::kRouterMaxRows;
+
+    // 0. Pass 6C WIDE_SH=1 (M <= 96): Launch Shared Expert on side-stream s_aux_ CONCURRENTLY
+    //    with Router Gate + Top-K6 + CSR Bucketing (+ standalone routed W1W3) on main stream_!
+    //    Uses dedicated d_shared_act_fp8_/sc_ (zero aliasing with d_act_fp8_!) and waits on
+    //    ev_shared_done_ before the first kernel that can read d_shared_out_.
+    if (wide_sh && !use_rides_sh_router && !use_binv_cosched_sh_router) {
+        if (!x_act_fp8_ready) {
+            launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
+            x_act_fp8_ready = true;
+        }
+        if (!launch_shared_async(false)) return false;
+    }
+
+    // 1-2. Canonical Top-6 Router + CSR Packer (Pass 9C: 1-launch fused GEMV+Top6+CSR for M<=7,
+    //      fused Top6+CSR for M=8..64 -> eliminates 1-2 kernel launches/layer, 0-ULP bit-exact!)
+    // Pass 15J (GB10 silicon receipt):
+    //   - p13c decode MoE is 0-ULP bit-exact with A4C4(128) across M=1..640 (0/M*5120 diffs!) and
+    //     1.10x-1.26x faster (-0.77..-1.56 ms/L on CED L36..L39 & C8/C16 batched prefills M=128..640).
+    //   - For M > 640 (A4/C4 prefill), MT=128 beats MT=64 at every M >= 32 (both skip inactive m_sub
+    //     warps/tiles, while MT=128 halves cold MXFP4 weight reads for experts with 65..128 tokens!).
+    // Pass 15M #4B: `DS41_PREFILL_MOE_P13C_MAX_M` (default 768) is the last row count of p13c. Longer passes
+    // take the tiled kernels.
+    prof_start();
+    const bool use_p13c_decode_moe =
+        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt(), tiled_768);
+    const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576 || tiled_768) && ((H % 256) == 0);
+    const bool use_a4_w1w3_dec   = (!use_p13c_decode_moe) && (!force_prefill_kernels) && (M >= 17 && M <= 96) && tc_dec && shape_a4_ok;
+    const bool use_a4_c4_prefill = (!use_p13c_decode_moe) && (M >= 17 || force_prefill_kernels) && shape_a4_ok && !use_a4_w1w3_dec;
+    const int a4_m_tile = env_prefill_opt_enabled() ? 128 : ((M <= 2048) ? 64 : 128);
+    // Pass 16H: Expert-Adaptive Hybrid W1W3 (`M in [160, 2560]`, 0-ULP & BINV=1 exact):
+    //   GB10 silicon-proven faster than BOTH `p13c<16>` AND `a4_opt<128>`/`p15l<96,192>` across M=160..2560!
+    //   sparse experts (`m_cnt <= 16`) -> `p13c<16>` (245 GB/s!), dense experts (`m_cnt > 16`) -> `a4_opt<128>`!
+    //   Width 768 has the hybrid with the sized P24D queues only, a4_opt is not tested there.
+    const bool hybrid_768 = tiled_768 && ds41::prefill_w1w3_p24d::use_sized_queues(
+        M, I_rank, p16a_work_cap_, false, ds41::p37b::ced_sized_w1w3());
+    const bool use_p16h_hybrid_a4 =
+        use_a4_c4_prefill && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() && tc_dec && env_decode_moe_opt() &&
+        (a4_m_tile == 128) && (M >= 160 && M <= 2560) &&
+        (I_rank == 576 || hybrid_768) && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
+    // Pass 15Q: Prefill MoE Turbo toggles (strictly 0-ULP; BINV=1 for M<=1024 stays 100% untouched!)
+    const bool p15q_moe_ok =
+        use_a4_c4_prefill && env_prefill_opt_enabled() &&
+        (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels);
+    const bool use_w1w3_m96 =
+        (!use_p16h_hybrid_a4) && p15q_moe_ok && env_prefill_w1w3_m96() && (M >= 1024) && ((I_rank % 192) == 0) && ((H % 128) == 0);
+    const bool use_w2_zipf =
+        (!use_p16h_hybrid_a4) && p15q_moe_ok && env_w2_zipf_interleave() && (M >= 128);
+    const bool use_w2_p15l_l2pin =
+        p15q_moe_ok && env_prefill_w2_l2pin() && env_prefill_w2_p13e() &&
+        (M >= 1024) && (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
+    const bool use_discard_l2 =
+        p15q_moe_ok && env_prefill_discard_l2() && (M >= 256);
+    const int csr_tile_m = use_a4_c4_prefill
+        ? (use_w2_zipf ? 0 : (use_w1w3_m96 ? 96 : a4_m_tile))
+        : 0;
+
+    const bool can_rides_router =
+        !vl_bias_active &&
+        ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
+        (env_batch_invariant_exact() == 0) &&
+        (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 16) && (csr_tile_m == 0) &&
+        (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
+        ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
+    const bool can_fuse_router_all =
+        !vl_bias_active &&
+        (env_batch_invariant_exact() == 0) &&
+        (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 8) && (csr_tile_m == 0) &&
+        (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
+        ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
+    const bool cert_router_eligible =
+        !vl_bias_active &&
+        ds41::p20bd::env_cert_int8_router() &&
+        !sp_active && !force_prefill_kernels && (csr_tile_m == 0) &&
+        (M >= 1 && M <= ds41::p20bd::env_cert_int8_router_max_m()) &&
+        env_decode_fused() && env_tc_decode_gemv() &&
+        lw.cert_router.valid() &&
+        (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+        ((H % 512) == 0) &&
+        (((reinterpret_cast<uintptr_t>(d_x_in) |
+           reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) |
+           reinterpret_cast<uintptr_t>(lw.cert_router.w_int8)) & 15u) == 0u) &&
+        (d_cert_router_surv_mask_ != nullptr) &&
+        (d_cert_router_cand_eids_ != nullptr) &&
+        (d_cert_router_cand_cnt_ != nullptr) &&
+        (d_cert_router_arrive_ != nullptr);
+    const bool use_p20d_cosched_sh_router =
+        cert_router_eligible &&
+        (M <= ds41::p20bd::env_cert_int8_router_cosched_max_m()) &&
+        (use_binv_cosched_sh_router ||
+         (use_rides_sh_router &&
+          ds41::decode_fused::compute_binv_cosched_grid(M, I_shared, H).valid &&
+          (d_moe_work_ctr_ != nullptr)));
+
+    // Packed and split gathers advance the same ring sequence read by the
+    // first W2 reservation. Ping-pong gathers already run on comm_stream_.
+    auto order_w2_after_moe_ag = [&]() {
+        if (!comm_.w2_direct_mr_enabled || !comm_stream_) return true;
+        return check_cuda(cudaEventRecord(sp_moe_ag_done_ev_, stream_), "record MoE AllGather", err_out) &&
+               check_cuda(cudaStreamWaitEvent(comm_stream_, sp_moe_ag_done_ev_, 0), "W2 wait MoE AllGather", err_out);
+    };
+    uint16_t* tap = nullptr;
+    if (moe_tetris_capture_enabled_ && !sp_active && !force_prefill_kernels &&
+        M >= 1 && M <= ds41::moe_tetris::kMaxTetrisM && weights_->rank() == 0 && d_tetris_eids_) {
+        const int slot = ds41::moe_tetris::tap_slot_for_layer(layer_id);
+        if (slot >= 0) tap = d_tetris_eids_ + slot * ds41::moe_tetris::kTetrisTapStrideElems;
+    }
+    // Where the ids and weights of this pass are. Only DS41_TP3_ROUTER_RANK2 moves them.
+    int32_t* routed_eids = d_router_eids_;
+    float*   routed_rw   = d_router_rw_;
+    auto launch_topk_csr = [&]() {
+        ds41::decode_fused::launch_router_topk6_csr_p15i(
+            d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+            routed_eids, routed_rw, d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+            d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, stream_, -1, tap);
+        tap = nullptr; // Captured by value in the kernel arguments.
+    };
+    bool sp_moe_ag_done = false;
+    if (use_rank2_router) {
+        // The whole shared expert already runs on s_aux_. Rank 2's top-6 kernel writes into its packet and
+        // builds the CSR; the others build the same CSR from the packet. The gather is the only ring op
+        // between the attention AllReduce and the MoE AllReduce, and it is done on stream_ before W1/W3 starts.
+        const bool routes = R == rr::kRouterRank;
+        const auto place = [&](uint8_t* packet) {
+            routed_eids = reinterpret_cast<int32_t*>(packet);
+            routed_rw   = reinterpret_cast<float*>(packet + rr::router_weights_off(M));
+        };
+        if (routes) {
+            place(d_router_r2_tx_);
+            if (!check_cuda(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+                    d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data), d_router_raw_,
+                    M, I_shared, H, stream_), "rank 2 router", err_out)) {
+                return false;
+            }
+            launch_topk_csr();
+        }
+        if (!comm_.allgather_decode_bytes(d_router_r2_tx_, d_router_r2_rx_, rr::router_packet_bytes(M), stream_)) {
+            if (err_out) *err_out = "DS41_TP3_ROUTER_RANK2: the gather of the routed experts failed";
+            return false;
+        }
+        place(d_router_r2_rx_ + rr::router_gathered_off(M));
+        if (!routes) {
+            rt_moe_pack_csr_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                routed_eids, routed_rw, M,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
+                0, nullptr, nullptr, nullptr, d_moe_work_ctr_);
+        }
+        if (!check_cuda(cudaGetLastError(), "rank 2 router CSR", err_out)) return false;
+    } else if (use_p20d_cosched_sh_router && csr_tile_m == 0) {
+        // Pass 20D-1: 0-ULP Certified INT8 Router Screen+Filter co-scheduled inside Pass 17E 192-CTA grid
+        // (reads 1.97 MB INT8 instead of 3.93 MB BF16!), followed by PDL Exact BF16 Rescore + TopK6 + CSR!
+        if (!x_act_fp8_ready) {
+            launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
+            x_act_fp8_ready = true;
+        }
+        ds41::p20bd::cuda::launch_binv_cosched_shared_w1w3_plus_cert_int8_router(
+            d_act_fp8_, d_act_scale_,
+            lw.shared_w1.weight, lw.shared_w1.scale,
+            lw.shared_w3.weight, lw.shared_w3.scale,
+            d_sh_p12_scratch_, d_sh_p12_ctr_,
+            d_shared_act_fp8_, d_shared_act_sc_, I_shared,
+            d_x_in, lw.cert_router,
+            lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+            d_router_raw_,
+            d_cert_router_surv_mask_, d_cert_router_cand_eids_, d_cert_router_cand_cnt_,
+            d_cert_router_arrive_, M, H, stream_);
+        if (!launch_shared_async(true)) return false;
+        ds41::p20bd::cuda::launch_cert_router_rescore_topk6_csr(
+            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+            lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+            d_cert_router_surv_mask_, d_cert_router_cand_eids_, d_cert_router_cand_cnt_,
+            d_router_raw_, d_router_eids_, d_router_rw_,
+            d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+            d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_,
+            d_cert_router_arrive_, M, H, stream_);
+    } else if (use_rides_sh_router && csr_tile_m == 0) {
+        if (!x_act_fp8_ready) {
+            launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
+            x_act_fp8_ready = true;
+        }
+        ds41::decode_fused::launch_rides_shared_w1w3_plus_router_p15s(
+            d_act_fp8_, d_act_scale_,
+            lw.shared_w1.weight, lw.shared_w1.scale,
+            lw.shared_w3.weight, lw.shared_w3.scale,
+            d_sh_p12_scratch_, d_sh_p12_ctr_,
+            d_shared_act_fp8_, d_shared_act_sc_, I_shared,
+            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+            d_router_raw_, M, H, stream_);
+        if (!launch_shared_async(true)) return false;
+        launch_topk_csr();
+    } else if (use_binv_cosched_sh_router && csr_tile_m == 0) {
+        if (!x_act_fp8_ready) {
+            launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
+            x_act_fp8_ready = true;
+        }
+        ds41::decode_fused::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
+            d_act_fp8_, d_act_scale_,
+            lw.shared_w1.weight, lw.shared_w1.scale,
+            lw.shared_w3.weight, lw.shared_w3.scale,
+            d_sh_p12_scratch_, d_sh_p12_ctr_,
+            d_shared_act_fp8_, d_shared_act_sc_, I_shared,
+            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+            d_router_raw_, M, H, stream_);
+        if (!launch_shared_async(true)) return false;
+        launch_topk_csr();
+    } else if (cert_router_eligible) {
+        // Pass 20D-1: Standalone 0-ULP Certified INT8 Router Screen+Filter -> Exact BF16 Rescore + TopK6 + CSR (M <= 32)
+        ds41::p20bd::cuda::launch_cert_router_standalone(
+            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+            lw.cert_router,
+            lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+            d_router_raw_,
+            d_cert_router_surv_mask_,
+            d_cert_router_cand_eids_, d_cert_router_cand_cnt_,
+            d_router_eids_, d_router_rw_,
+            d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+            d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_,
+            d_cert_router_arrive_, M, H, stream_);
+    } else if (can_rides_router) {
+        // Pass 15S RIDES: 96-CTA (2.00x48 SM) PDL router (1-launch M=1: 23.8us; 2-launch M=2..16: 25.4us, 0-ULP!)
+        ds41::decode_fused::launch_router_rides_p15s(
+            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+            lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+            d_router_raw_, d_router_eids_, d_router_rw_,
+            d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+            d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H, stream_);
+    } else if (can_fuse_router_all) {
+        const auto* w_bf16 = static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data);
+        const dim3 rgrid((kNumRoutedExperts + 7) / 8, 1);
+        const dim3 rblk(32, 8);
+        if (M == 1) {
+            rt_router_gemv_topk6_csr_fused_kernel<1, true><<<rgrid, rblk, 0, stream_>>>(
+                d_x_in, w_bf16, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                d_router_raw_, d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H);
+        } else if (M == 6) {
+            rt_router_gemv_topk6_csr_fused_kernel<6, true><<<rgrid, rblk, 0, stream_>>>(
+                d_x_in, w_bf16, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                d_router_raw_, d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H);
+        } else if (M == 8) {
+            rt_router_gemv_topk6_csr_fused_kernel<8, true><<<rgrid, rblk, 0, stream_>>>(
+                d_x_in, w_bf16, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                d_router_raw_, d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H);
+        } else if (M <= 4) {
+            rt_router_gemv_topk6_csr_fused_kernel<4, false><<<rgrid, rblk, 0, stream_>>>(
+                d_x_in, w_bf16, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                d_router_raw_, d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H);
+        } else {
+            rt_router_gemv_topk6_csr_fused_kernel<8, false><<<rgrid, rblk, 0, stream_>>>(
+                d_x_in, w_bf16, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                d_router_raw_, d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, H);
+        }
+    } else {
+        const __nv_bfloat16* x_router = sp_active ? (d_x_in + sp_ro * H) : d_x_in;
+        const int M_router = sp_active ? M_sp : M;
+        // router192: the kernel that launch_linear_dense takes for 33..128 rows.
+        const bool p13d_router_ok =
+            env_prefill_attn_opt() && (M_router > 128 || force_prefill_kernels) &&
+            (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels || (router192 && tc_dec)) &&
+            (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+            ((H & 63) == 0) && ((kNumRoutedExperts & 1) == 0) &&
+            (((reinterpret_cast<uintptr_t>(x_router) | reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
+        if (M_router > 0 && !router_ready) {
+            if (p13d_router_ok) {
+                ds41::prefill_attn_opt::launch_prefill_bf16_opt<false, 2>(
+                    x_router, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                    d_router_raw_, M_router, kNumRoutedExperts, H, 1.0f, nullptr, stream_);
+            } else if (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && ((H & 31) == 0)) {
+                namespace def = ds41::decode_evict_first;
+                if (!check_cuda(launch_linear_dense<false, 2>(
+                        x_router, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
+                        M_router, kNumRoutedExperts, H, 1.0f, nullptr, stream_, force_prefill_kernels, -1, -1, -1,
+                        def::applies(def::mask(), def::kMoe, M_router)),
+                        "run_moe_sublayer router dense", err_out)) {
+                    return false;
+                }
+            } else {
+                rt_router_scores_kernel<<<dim3((kNumRoutedExperts + 3) / 4, M_router), dim3(32, 4), 0, stream_>>>(
+                    x_router, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
+                    M_router, kNumRoutedExperts, H);
+            }
+        }
+        if (!vl_bias_active && !sp_active && csr_tile_m == 0 && env_decode_fused() &&
+            (M <= 16 || (!force_prefill_kernels && M <= m192::max_m(router192) && env_batch_invariant_exact() > 0))) {
+            // Pass 15M: Wire Pass 15I PDL TopK-6 + CSR kernel (M <= 16, preloads gate_bias before pdl_wait
+            // and wakes downstream Decode MoE W1W3 via pdl_launch_dependents, 0-ULP bit-exact!)
+            launch_topk_csr();
+        } else if (!vl_bias_active && !sp_active && M <= 128) {
+            rt_router_topk6_pack_csr_fused_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
+                d_router_eids_, d_router_rw_,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
+                csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
+        } else {
+            int32_t* eids_dst = sp_active ? (d_router_eids_ + sp_ro * kTopK) : d_router_eids_;
+            float*   rw_dst   = sp_active ? (d_router_rw_ + sp_ro * kTopK) : d_router_rw_;
+            const size_t moe_q_bytes = static_cast<size_t>(M_sp_stride) * kSpMoeAgRowBytes;
+            const size_t q_local_cap =
+                static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+            const bool sp_packed_moe_ag_ok =
+                sp_active && (H == kHiddenSize) && (kTopK == 6) &&
+                (static_cast<size_t>(sp_ranks()) * moe_q_bytes <= q_local_cap);
+            uint8_t* const sp_packed_all = sp_packed_moe_ag_ok ? reinterpret_cast<uint8_t*>(d_q_local_) : nullptr;
+            uint8_t* const sp_packed_q   = sp_packed_moe_ag_ok ? (sp_packed_all + static_cast<size_t>(R) * moe_q_bytes) : nullptr;
+            const bool use_direct_ag_tail = sp_packed_moe_ag_ok && direct_moe_ag_ready;
+            if (M_router > 0) {
+                const ds41::vision::VisionRouterMaskMap vl_map = vl_bias_active
+                    ? ds41::vision::compute_vision_router_mask_map(
+                          sp_active, sp_cyclic4, c4_trim_off, activation_row, static_cast<int>(sp_ro), R, sp_ranks())
+                    : ds41::vision::VisionRouterMaskMap{};
+                rt_router_topk6_canonical_kernel<<<M_router, 32, 0, stream_>>>(
+                    d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                    eids_dst, rw_dst, M_router, use_direct_ag_tail ? sp_packed_q : nullptr,
+                    kSpMoeAgRowBytes,
+                    vl_bias_active ? lw.ffn_gate_bias_vl.data : nullptr,
+                    vl_bias_active ? lw.ffn_gate_bias_vl.dtype : 0u,
+                    vl_bias_active ? d_vis_row_mask_ : nullptr,
+                    vl_map.base,
+                    vl_map.stride);
+            }
+            if (sp_active) {
+                if (sp_packed_moe_ag_ok) {
+                    // Pass 14D/15M/16H: Pack (fp8 + sc + eids + rw) = 5,328 B/row into ONE 1-chunk AllGather;
+                    // when `use_direct_ag_tail` is set, Step 2 p13e + router ALREADY wrote packed_q directly!
+                    if (!use_direct_ag_tail) {
+                        uint8_t* fp8_sp = d_act_fp8_ + sp_ro * H;
+                        uint8_t* sc_sp  = d_act_scale_ + sp_ro * (H / 32);
+                        if (!x_act_fp8_ready && M_sp > 0) {
+                            launch_act_quant_mxfp8(d_x_in + sp_ro * H, fp8_sp, sc_sp, M_sp, H, stream_);
+                        }
+                        if (M_sp > 0) {
+                            const unsigned int pb = static_cast<unsigned int>(
+                                std::min<size_t>(96u, (static_cast<size_t>(M_sp) * kSpMoeAgRowU4 + 255u) / 256u));
+                            rt_sp_pack_moe_ag_kernel<<<pb, 256, 0, stream_>>>(
+                                fp8_sp, sc_sp, eids_dst, rw_dst, sp_packed_q, M_sp);
+                        }
+                    }
+                    if (!run_sp_allgather_bytes(sp_packed_q, sp_packed_all, moe_q_bytes, stream_, err_out) ||
+                        !order_w2_after_moe_ag()) {
+                        return false;
+                    }
+                    const unsigned int ub = static_cast<unsigned int>(
+                        std::min<size_t>(96u, (static_cast<size_t>(M) * kSpMoeAgRowU4 + 255u) / 256u));
+                    if (sp_cyclic4) {
+                        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                            ds41::cyclic4_ced::rt_cyclic4_unpack_moe_ag_kernel<decltype(w)::value><<<ub, 256, 0, stream_>>>(
+                                sp_packed_all, d_act_fp8_, d_act_scale_, d_router_eids_, d_router_rw_, c4_trim_off, M, M_sp_stride);
+                        });
+                    } else {
+                        rt_sp_unpack_moe_ag_kernel<<<ub, 256, 0, stream_>>>(
+                            sp_packed_all, d_act_fp8_, d_act_scale_, d_router_eids_, d_router_rw_, M, M_sp_stride, R);
+                    }
+                    sp_moe_ag_done = true;
+                } else {
+                    if (!run_sp_allgather_bytes(eids_dst, d_router_eids_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(int32_t), stream_, err_out) ||
+                        !run_sp_allgather_bytes(rw_dst, d_router_rw_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(float), stream_, err_out)) {
+                        return false;
+                    }
+                }
+            }
+            if (M >= 128) {
+                // Fast 48-CTA GPU CSR packer (reuses idle d_moe_out_band_ for 73 KB block histogram!)
+                int32_t* d_csr_blk = reinterpret_cast<int32_t*>(d_moe_out_band_);
+                const int n_pairs = M * kTopK;
+                rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    d_router_eids_, n_pairs, d_csr_blk);
+                rt_moe_pack_csr_scan_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_csr_blk, d_active_exp_, d_expert_offs_, num_active,
+                    csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_);
+                if (use_w2_zipf) {
+                    // Zipf Front/Back tile interleaving is 100% deadlock-free & 0-ULP on zero-ticket W1W3;
+                    // persistent ticket-ordered W2 requires canonical ascending-ei order (rebuilt before W2!).
+                    ds41::prefill_p15o::launch_p15o_zipf_interleave_tile_order(
+                        d_expert_offs_, num_active, use_w1w3_m96 ? 96 : a4_m_tile,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, stream_, 4096);
+                }
+                rt_moe_pack_csr_scatter_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    d_router_eids_, d_router_rw_, n_pairs, d_csr_blk,
+                    d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_);
+            } else {
+                const int csr_blk_threads = (M * kTopK <= 768) ? kNumRoutedExperts : 256;
+                rt_moe_pack_csr_kernel<<<1, csr_blk_threads, 0, stream_>>>(
+                    d_router_eids_, d_router_rw_, M,
+                    d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
+                    csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
+            }
+        }
+    }
+    // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
+    if (tap) {
+        const int n_pairs = M * kTopK;
+        rt_tetris_pack_eids_kernel<<<(n_pairs + 127) / 128, 128, 0, stream_>>>(routed_eids, tap, n_pairs);
+    }
+    if (op_prof_) {
+        prof_end(op_prof_->moe_router_csr_ms);
+        int32_t h_nact = 0;
+        if (cudaMemcpy(&h_nact, num_active, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            op_prof_->active_experts_sum += static_cast<uint64_t>(h_nact);
+        }
+    }
+
+    // 3. Quantize d_x_in ONCE to block-32 MXFP8 (in SP mode: already done & gathered when sp_moe_ag_done!)
+    if (sp_active) {
+        if (!sp_moe_ag_done) {
+            uint8_t* fp8_sp = d_act_fp8_ + sp_ro * H;
+            uint8_t* sc_sp  = d_act_scale_ + sp_ro * (H / 32);
+            if (!x_act_fp8_ready) {
+                launch_act_quant_mxfp8(d_x_in + sp_ro * H, fp8_sp, sc_sp, M_sp, H, stream_);
+            }
+            if (!run_sp_allgather_bytes(fp8_sp, d_act_fp8_, static_cast<size_t>(M_sp_stride) * H, stream_, err_out) ||
+                !run_sp_allgather_bytes(sc_sp, d_act_scale_, static_cast<size_t>(M_sp_stride) * (H / 32), stream_, err_out) ||
+                !order_w2_after_moe_ag()) {
+                return false;
+            }
+        }
+    } else if (!x_act_fp8_ready) {
+        launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
+    }
+
+    stamp_decode(p36a::offset(layer_id, p36a::RoutedMoe));
+    auto arm_next_layer_wait_l2pf = [&](unsigned path = 0) {
+        if (d_stage_stamps_ && (prestaged_engram_mask_ & 0x80u) && p38a::detail()) {
+            p38a::mark_kernel<<<1, 1, 0, stream_>>>(d_stage_stamps_ + p36a::offset(layer_id, p36a::MoeAr),
+                d_stage_stamps_ + p38a::offset(layer_id, p38a::MoePath), path);
+        } else stamp_decode(p36a::offset(layer_id, p36a::MoeAr));
+        // Pass 15 Archaeology MAX_BS=7 gate: disable L2PF for M > 42 (B > 7) to avoid C16 L2 thrash (+2.75 ms/step)!
+        if (sp_active || force_prefill_kernels || M > 42 || weights_->world_size() <= 1) return;
+        // The skip knob is stale once the side stream runs the FFN projection (not in this window).
+        if (l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
+                env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
+                ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
+        if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
+        const int next_lid = layer_id + 1;
+        const bool w1_tail = comm_.set_next_l2_prefetch_third && mhc_side_decode_scope_ && l2pf_windows::w1_tail(M);
+        if (w1_tail && next_lid == cfg_.end_layer && l2pf_head_span_.valid()) {
+            comm_.set_next_l2_prefetch(l2pf_head_span_.ptr, l2pf_head_span_.bytes, nullptr, 0u);
+            return;
+        }
+        if (next_lid >= cfg_.end_layer || !weights_->has_layer(next_lid)) return;
+        const LayerWeights& next_lw = weights_->layer(next_lid);
+        const void*  p0 = nullptr;
+        size_t       b0 = 0u;
+        const void*  p1 = nullptr;
+        size_t       b1 = 0u;
+        const int W = weights_->world_size();
+        const auto tp_shard = ds41::tp::attn_shard(R, W);
+        const bool next_shard_qkv =
+            d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+            ds41::sharded::should_shard_qkv(
+                W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
+                comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+        // DS41_TP3_WQB_FULL_L2PF: three ranks, 9..42 rows. The whole wq_b slice, split with W2 while W2 runs.
+        // Skip when DS41_TP3_QTAIL_HEADS splits rank 2's wq_b reads into two non-contiguous ranges.
+        if (next_shard_qkv && tp3_qtail_.heads(M) == 0 && l2pf_windows::wqb_full(W, M) && comm_.set_next_l2_prefetch_third &&
+            comm_.decode_direct_mr_enabled && next_lw.wq_a.valid() && next_lw.wkv.valid() &&
+            (M > l2pf_windows::kAgWqbMaxM || l2pf_w2_will_fire(next_lid, next_lw, M))) {
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, W);
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, W);
+            size_t unit = 0u;
+            const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+            if (qa.bytes && kv.bytes && wqb.valid()) {
+                const auto plan = l2pf_windows::wqb_full_plan(
+                    M, {next_lw.wq_a.weight + qa.offset, qa.bytes}, {next_lw.wkv.weight + kv.offset, kv.bytes},
+                    wqb, unit);
+                comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
+                comm_.set_next_l2_prefetch_third(plan.s2);
+                return;
+            }
+        }
+        // DS41_L2PF_WINDOWS bit 8 (W1): the same wq_a + wkv slices without the P38A Z2B AG hint, only
+        // when bit 1 (W2) will prefetch wq_b under the next layer's q AllGather; otherwise keep wq_b here.
+        if (next_shard_qkv &&
+            (p38a::split_prefetch(M) || (l2pf_windows::w1_qkv(M) && l2pf_w2_will_fire(next_lid, next_lw, M))) &&
+            comm_.decode_direct_mr_enabled &&
+            next_lw.wq_a.valid() && next_lw.wkv.valid()) {
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, W);
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, W);
+            if (qa.bytes && kv.bytes) {
+                l2pf_windows::W1Plan plan{{next_lw.wq_a.weight + qa.offset, qa.bytes},
+                                          {next_lw.wkv.weight + kv.offset, kv.bytes}, {}};
+                if (w1_tail) {
+                    // Layer 14's Engram projection normally ran beside L1..L13, so only layer 1 starts with one.
+                    const auto engram = next_lid == ds41::kEngramLayers[0] ? engram_wkv_head_span(next_lw, M)
+                                                                           : l2pf_windows::Span{};
+                    size_t unit = 0u;
+                    const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+                    // The next QKV wait takes the head of `wqb`. Rank 2 with DS41_TP3_QTAIL_HEADS goes on behind it.
+                    const auto rest = qtail_rest_span(next_lw, M);
+                    plan = l2pf_windows::w1_tail_plan(
+                        plan.s0, plan.s1, rest.valid() ? l2pf_windows::span_head(rest, unit, l2pf_windows::kW1TailBytes)
+                                                       : l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram, W);
+                }
+                comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
+                if (plan.s2.ptr != nullptr) comm_.set_next_l2_prefetch_third(plan.s2);
+                return;
+            }
+        }
+        if (next_lw.wq_a.valid()) {
+            if (next_shard_qkv && next_lw.wq_a.rows >= kQLoraRank) {
+                const auto q = sharded::row_shard(kQLoraRank, R, W);
+                p0 = next_lw.wq_a.weight + static_cast<size_t>(q.first) * next_lw.wq_a.cols;
+                b0 = std::min<size_t>(static_cast<size_t>(q.rows) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
+            } else {
+                p0 = next_lw.wq_a.weight;
+                b0 = std::min<size_t>(static_cast<size_t>(next_lw.wq_a.rows) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
+            }
+        }
+        l2pf_windows::Span qtail_rest; // rank 2: the reads of `wq_b` behind p1
+        if (next_shard_qkv && tp3_qtail_.heads(M) > 0) {
+            size_t unit = 0u;
+            const auto first = wq_b_slice_span(next_lid, next_lw, M, unit), rest = qtail_rest_span(next_lw, M);
+            // Up to 16 rows the next QKV wait takes `first`, so start with what it leaves.
+            const bool ag_first = rest.valid() && l2pf_w2_will_fire(next_lid, next_lw, M);
+            const auto sp = l2pf_windows::span_head(ag_first ? rest : first, unit, l2pf_windows::kSpanCapBytes);
+            p1 = sp.ptr;
+            b1 = sp.bytes;
+            if (rest.valid() && !ag_first) qtail_rest = l2pf_windows::span_head(rest, unit, l2pf_windows::kSpanCapBytes - sp.bytes);
+        } else if (next_lw.wq_b.valid()) {
+            const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : tp_shard.q_rows;
+            const int wqb_off  = tp_shard.wq_b_off(next_lw.attn_sharded_in_pack);
+            if (wqb_off + wqb_rows <= next_lw.wq_b.rows) {
+                const void* z2b_ptr = nullptr;
+                size_t      z2b_bytes = 0u;
+                if (z2b_bridge_ != nullptr && z2b_bridge_->wq_b_prefetch_span(
+                        next_lid, M, wqb_rows, next_lw.wq_b.cols, wqb_off, z2b_ptr, z2b_bytes)) {
+                    p1 = z2b_ptr;
+                    b1 = std::min<size_t>(z2b_bytes, 8ULL * 1024 * 1024);
+                } else {
+                    p1 = next_lw.wq_b.weight + static_cast<size_t>(wqb_off) * next_lw.wq_b.cols;
+                    b1 = std::min<size_t>(static_cast<size_t>(wqb_rows) * next_lw.wq_b.cols, 8ULL * 1024 * 1024);
+                }
+            }
+        }
+        if ((p0 && b0 > 0u) || (p1 && b1 > 0u)) {
+            comm_.set_next_l2_prefetch(p0, b0, p1, b1);
+            if (qtail_rest.valid() && comm_.set_next_l2_prefetch_third) {
+                comm_.set_next_l2_prefetch_third(l2pf_windows::as_rows(qtail_rest));
+            }
+            // Bit 16: go on after the arrival. Decode segments only (they join the stream at their end),
+            // and not into a layer that starts the next segment: that join would then be on the path.
+            if (comm_.set_next_l2_post && mhc_side_decode_scope_ && l2pf_windows::w1_post(M) &&
+                !is_engram_layer(next_lid)) {
+                comm_.set_next_l2_post(l2pf_windows::kPostBudgetNs);
+            }
+        }
+    };
+
+    if (use_a4_c4_prefill) {
+        // Pass 6D: L2-Hot Per-Band Shared W2!
+        // When fused shared W1+W3 runs at prefill M >= 256, run ONLY shared W1+W3+SwiGLU+Quant
+        // into d_shared_act_fp8_/sc_ (4.7 MB) here, then run shared W2 PER-BAND directly into
+        // L2-hot d_moe_out_band_ (evict_last) right before each C4-K128 W2 band -> eliminates
+        // 335.5 MB/L of d_shared_out_ DRAM round-trip with 0-ULP bit-exact FP32!
+        const bool can_fuse_prefill_sh =
+            run_shared && (I_shared & 63) == 0 && (H & 63) == 0 &&
+            ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+        const bool use_l2_shared_band =
+            !wide_sh && can_fuse_prefill_sh && (M >= 256) &&
+            ((I_shared & 31) == 0) && ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+
+        bool shared_done = wide_sh;
+        if (!wide_sh && run_shared) {
+            prof_start();
+            if (use_l2_shared_band) {
+                const bool p13d_sh_ok =
+                    env_prefill_attn_opt() && (M > 128 || force_prefill_kernels) &&
+                    (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+                    ((H & 63) == 0) && ((I_shared & 63) == 0) &&
+                    (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
+                       reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
+                if (p13d_sh_ok) {
+                    ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+                        d_act_fp8_, d_act_scale_,
+                        lw.shared_w1.weight, lw.shared_w1.scale,
+                        lw.shared_w3.weight, lw.shared_w3.scale,
+                        d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, stream_);
+                } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
+                    (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+                    ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(lw.shared_w1.scale) & 3u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(lw.shared_w3.scale) & 3u) == 0u)) {
+                    dim3 sgrid((I_shared + 63) / 64, (M + 63) / 64);
+                    rt_prefill_shared_w1w3_64x64_k128_kernel<<<sgrid, 256, 0, stream_>>>(
+                        d_act_fp8_, d_act_scale_,
+                        lw.shared_w1.weight, lw.shared_w1.scale,
+                        lw.shared_w3.weight, lw.shared_w3.scale,
+                        d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+                } else {
+                    dim3 sgrid((I_shared + 63) / 64, (M + 127) / 128);
+                    rt_shared_w1w3_swiglu_quant_kernel<<<sgrid, 256, 0, stream_>>>(
+                        d_act_fp8_, d_act_scale_,
+                        lw.shared_w1.weight, lw.shared_w1.scale,
+                        lw.shared_w3.weight, lw.shared_w3.scale,
+                        d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
+                }
+                shared_done = true;
+            } else if (can_fuse_prefill_sh) {
+                uint8_t* sh_fp8 = reinterpret_cast<uint8_t*>(d_shared_act_);
+                uint8_t* sh_sc  = reinterpret_cast<uint8_t*>(d_shared_gate_);
+                dim3 sgrid((I_shared + 63) / 64, (M + 127) / 128);
+                rt_shared_w1w3_swiglu_quant_kernel<<<sgrid, 256, 0, stream_>>>(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    sh_fp8, sh_sc, M, I_shared, H);
+                if (!check_cuda(launch_linear_fp8_prequant(sh_fp8, sh_sc, lw.shared_w2, d_shared_out_, false,
+                                                           M, H, I_shared, 0, 0, stream_,
+                                                           1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels),
+                                "run_moe_sublayer fused prefill shared_w2", err_out)) {
+                    return false;
+                }
+                shared_done = true;
+            } else {
+                if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
+                                                           M, I_shared, H, 0, 0, stream_,
+                                                           1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels),
+                                "run_moe_sublayer shared_w1", err_out) ||
+                    !check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
+                                                           M, I_shared, H, 0, 0, stream_,
+                                                           1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels),
+                                "run_moe_sublayer shared_w3", err_out)) {
+                    return false;
+                }
+                const int tot_s = M * I_shared;
+                rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, stream_>>>(
+                    d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+            }
+            if (op_prof_) prof_end(op_prof_->moe_shared_ms);
+        }
+
+        // 4a. PATH A4: Row-Major Zero-Copy Blackwell W1+W3 + Hoisted Hybrid Scales + Parallel Hot-Expert M-Tiles!
+        // Mapped P13C is limited to 16. CED uses M32 for the rest
+        // of the configured sparse bucket, then M64/M96.
+        prof_start();
+        const int max_tiles = std::min(4096, (M * kTopK + a4_m_tile - 1) / a4_m_tile + kNumRoutedExperts);
+        if (use_p16h_hybrid_a4) {
+            namespace p24d = ds41::prefill_w1w3_p24d;
+            const bool ced = (sp_cyclic4 || force_prefill_kernels) &&
+                layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128;
+            const int cutoff = ced || hybrid_768 ? ds41::ced_w2_p24b::env_ced_w1w3_p24b_sparse_m() : 16;
+            const int mapped = ds41::p37b::p13_rows(cutoff);
+            // tile_moe_ready_ has checked the terms of `sized` for hybrid_768.
+            const bool sized = hybrid_768 || (ced && p24d::env_w1w3_p24d_mode() != 0 &&
+                ds41::prefill_moe_tma::env_moe_tma_w1w3_mode() != 0 &&
+                p24d::use_sized_queues(M, I_rank, p16a_work_cap_, false, ds41::p37b::ced_sized_w1w3()) &&
+                p24d::can_use_w1w3_p24d(M, H, I_rank, lw.experts.tma_w1w3_valid, false, 1,
+                    reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
+                    d_p16a_work_items_ && d_p16a_num_work_, p16a_work_cap_));
+            if (sized) {
+                p24d::rt_p24d_build_work_96_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_expert_offs_, num_active, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_, false,
+                    static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_), d_p16a_num_work_, true, cutoff,
+                    d_moe_sparse_ei_, d_moe_num_sparse_, d_moe_work_ctr_ + 28, p24d::env_w1w3_p24d_grp());
+            } else {
+                rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_expert_offs_, num_active, mapped, 128, 4096,
+                    d_moe_sparse_ei_, d_moe_num_sparse_,
+                    d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                    d_moe_work_ctr_ + 28);
+            }
+            if (!check_cuda(ds41::decode_moe_opt::launch_decode_w1w3_p13c(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, M, H, I_rank, sm_count_,
+                    d_moe_num_sparse_, d_moe_work_ctr_ + 28, stream_, -1, d_moe_sparse_ei_),
+                    "run_moe_sublayer sparse w1w3", err_out)) {
+                return false;
+            }
+            if (sized) {
+                p24d::launch_prefill_moe_w1w3_p24d(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    num_active, d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_, M,
+                    lw.experts.d_w1_tmaps, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_tmaps, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    lw.experts.w1_stack_tmap, lw.experts.w3_stack_tmap, lw.experts.w1w3_stack_valid,
+                    d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, stream_, nullptr, 0, 0, 0, true, true, cutoff);
+            } else {
+                const int max_dt = std::min(4096, std::max(1, (M * kTopK) / (mapped + 1) + 32));
+                rt_prefill_moe_w1w3_a4_opt_kernel<128><<<dim3(I_rank / 96, max_dt), 384, 57344, stream_>>>(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+            }
+        } else if (use_w1w3_m96) {
+            const int max_tiles_96 = std::min(4096, (M * kTopK + 95) / 96 + kNumRoutedExperts);
+            rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>
+                <<<dim3(I_rank / 192, max_tiles_96), ds41_w1w3_p15l_threads<96, 192>(),
+                   ds41_w1w3_p15l_smem_bytes<96, 192, false>(), stream_>>>(
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        } else if (M >= 129 && env_prefill_opt_enabled()) {
+            // Width 768 takes P24D below its automatic minimum too, the other W1/W3 kernels are not tested there.
+            const bool use_tma_w1w3_sb = tiled_768 || ds41::prefill_moe_tma::can_use_moe_tma_w1w3(
+                M, H, I_rank, lw.experts.tma_w1w3_valid, use_w2_zipf,
+                ds41::prefill_moe_tma::env_moe_tma_w1w3_mode(),
+                reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
+                a4_m_tile);
+            const bool use_p16a_sb = !use_tma_w1w3_sb && env_prefill_w1w3_p16a() && !use_w2_zipf &&
+                                     ((H & 127) == 0) && ((I_rank % 96) == 0) &&
+                                     (d_p16a_work_items_ != nullptr) && (d_p16a_num_work_ != nullptr);
+            if (use_tma_w1w3_sb) {
+                if (tiled_768 || ds41::prefill_w1w3_p24d::can_use_w1w3_p24d(
+                        M, H, I_rank, lw.experts.tma_w1w3_valid, use_w2_zipf,
+                        ds41::prefill_w1w3_p24d::env_w1w3_p24d_mode(),
+                        reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
+                        (d_p16a_work_items_ != nullptr && d_p16a_num_work_ != nullptr), p16a_work_cap_)) {
+                    ds41::prefill_w1w3_p24d::launch_prefill_moe_w1w3_p24d(
+                        d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                        num_active, d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_, M,
+                        lw.experts.d_w1_tmaps, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                        lw.experts.d_w3_tmaps, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                        lw.experts.w1_stack_tmap, lw.experts.w3_stack_tmap, lw.experts.w1w3_stack_valid,
+                        d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, stream_);
+                } else {
+                    ds41::prefill_moe_tma::launch_prefill_moe_w1w3_tma(
+                        d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, max_tiles, a4_m_tile,
+                        lw.experts.d_w1_tmaps, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                        lw.experts.d_w3_tmaps, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                        lw.experts.w1_stack_tmap, lw.experts.w3_stack_tmap, lw.experts.w1w3_stack_valid,
+                        d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, stream_);
+                }
+            } else if (use_p16a_sb) {
+                const int n_tiles = I_rank / 96;
+                const int max_work = std::min(p16a_work_cap_, max_tiles * n_tiles);
+                auto* witems = static_cast<Ds41P16aWorkItem*>(d_p16a_work_items_);
+                rt_p16a_build_expert_work_kernel<<<1, 1, 0, stream_>>>(
+                    d_expert_offs_, num_active, a4_m_tile, n_tiles, p16a_work_cap_,
+                    witems, d_p16a_num_work_);
+                if (a4_m_tile == 64) {
+                    rt_prefill_moe_w1w3_p16a_kernel<64, false>
+                        <<<max_work, 384, ds41_w1w3_p16a_dyn_smem_bytes<64>(), stream_>>>(
+                        d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                        lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                        d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, witems, d_p16a_num_work_);
+                } else {
+                    rt_prefill_moe_w1w3_p16a_kernel<128, false>
+                        <<<max_work, 384, ds41_w1w3_p16a_dyn_smem_bytes<128>(), stream_>>>(
+                        d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                        lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                        d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, witems, d_p16a_num_work_);
+                }
+            } else if (a4_m_tile == 64) {
+                rt_prefill_moe_w1w3_a4_opt_kernel<64><<<dim3(I_rank / 96, max_tiles), 384, 40960, stream_>>>(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+            } else {
+                rt_prefill_moe_w1w3_a4_opt_kernel<128><<<dim3(I_rank / 96, max_tiles), 384, 57344, stream_>>>(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+            }
+        } else if (a4_m_tile == 64) {
+            rt_moe_prefill_w1w3_a4_kernel<64><<<dim3(I_rank / 96, max_tiles), 384, 40960, stream_>>>(
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        } else {
+            rt_moe_prefill_w1w3_a4_kernel<128><<<dim3(I_rank / 96, max_tiles), 384, 57344, stream_>>>(
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+
+        // Rebuild canonical ascending-ei tile table for persistent ticket-ordered W2 whenever
+        // W1W3 used M_TILE=96 or Zipf interleaving (ascending ei guarantees 100% deadlock-free slot 0..5 order!).
+        if (use_w1w3_m96 || use_w2_zipf) {
+            rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                d_expert_offs_, d_num_active_, a4_m_tile, 4096,
+                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_);
+        }
+
+        // Finish Shared W2 fallback if not fused above, or wait on s_aux_ if WIDE_SH=1 (M <= 96)
+        if (wide_sh) {
+            prof_start();
+            if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2 (A4)", err_out)) return false;
+            if (op_prof_) prof_end(op_prof_->moe_shared_ms);
+        } else if (run_shared && !shared_done) {
+            prof_start();
+            if (!check_cuda(launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
+                                              M, H, I_shared, 0, 0, stream_, force_prefill_kernels),
+                            "run_moe_sublayer shared_w2 fallback", err_out)) {
+                return false;
+            }
+            if (op_prof_) prof_end(op_prof_->moe_shared_ms);
+        }
+
+        // 4b. Pass 6D PATH C4-K128: K_STEP=128 Coalesced + Register-Hoisted Hybrid s2 Scales +
+        //     L2-Hot Shared-Band + No-Fence-On-Slot5 + Backoff Ticket-Ordered Canonical W2!
+        //     - nt_per_band = 4 (M<=4096) / 2 (M<=8192) -> <= 16.78 MB L2-resident (24 MB L2)!
+        //     - Preserves 4-band (4 x 1280 cols) DS41_SP_W2_OVERLAP=1 contract 0-ULP bit-exact!
+        prof_start();
+        const int n_tiles256 = H / 256; // 20
+        const bool use_w2_inplace = use_w2_opt && use_l2_shared_band;
+        const int nt_per_band = (use_w2_inplace && M <= 1024) ? 10 : ((M <= 4096) ? 4 : ((M <= 8192) ? 2 : 1)); // <= 20.97 MB < 24 MB L2!
+        const int sm_count = sm_count_;
+
+        const int w2_l2_budget_mib = env_w2_l2_budget_mib();
+        int num_sp_bands = 4;
+        if (w2_l2_budget_mib > 0) {
+            const size_t budget_bytes = static_cast<size_t>(w2_l2_budget_mib) * 1024u * 1024u;
+            static constexpr int kCandBands[] = {4, 5, 10};
+            num_sp_bands = 10;
+            for (int cb : kCandBands) {
+                if ((n_tiles256 % cb) == 0) {
+                    const int cols = (n_tiles256 / cb) * 256;
+                    if (static_cast<size_t>(M) * static_cast<size_t>(cols) * sizeof(float) <= budget_bytes) {
+                        num_sp_bands = cb;
+                        break;
+                    }
+                }
+            }
+            if ((n_tiles256 % num_sp_bands) != 0) num_sp_bands = 4;
+        }
+        const bool do_sp_w2_overlap =
+            sp_active && !sp_cyclic4 && (sp_bf16_dst == d_sub_out_bf16_) && sp_w2_overlap_env && comm_.sp_w2_overlap_enabled &&
+            (comm_stream_ != nullptr) && ((n_tiles256 % num_sp_bands) == 0) && (num_sp_bands <= kMaxSpW2Bands);
+
+        const bool use_p16b_inband_sh = ds41::prefill_p16b::env_prefill_inband_shared_w2();
+        const bool use_p16b_discard   = ds41::prefill_p16b::env_w2_band_discard_l2();
+        const bool do_direct_mr_tx = direct_mr_plan.valid && !use_w2_p15l_l2pin;
+        if (last_prefill_diag_.pp_mode == 0 && sp_active && M == last_prefill_diag_.ma) {
+            last_prefill_diag_.m1_dmr_valid = do_direct_mr_tx ? 1 : 0;
+        }
+        const int w2_overlap_sm_reserve = ds41::prefill_p16b::env_w2_overlap_sm_reserve(do_direct_mr_tx);
+
+        // Pass 16B: When DS41_PREFILL_INBAND_SHARED_W2=1 (default ON), run shared_w2 IN-BAND per
+        // L2-hot sub-band (<= 16 MiB, c_evict_last=true) instead of materializing 335.5 MB d_shared_out_!
+        const bool shared_precomputed_for_overlap =
+            (do_sp_w2_overlap || do_direct_mr_tx) && use_l2_shared_band && (d_shared_out_ != nullptr) && !use_p16b_inband_sh;
+        if (shared_precomputed_for_overlap) {
+            if (!check_cuda(launch_linear_fp8_prequant(
+                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, /*out_bf16=*/false,
+                    M, H, I_shared, 0, 0, stream_,
+                    1, 0, 0, 0, 0, 0, nullptr, nullptr, /*c_evict_last=*/false, force_prefill_kernels),
+                    "run_moe_sublayer precomputed shared_w2", err_out)) {
+                return false;
+            }
+        }
+        bool used_cyclic_out_band = false;
+        size_t cyclic_out_band_bytes = 0u;
+
+        auto launch_c4_band = [&](int nt0, int cur_nt, float* d_dst_f32, int out_stride, int out_cbase, uint32_t* ctr_ptr, int band_sm_count) -> bool {
+            const int dst_stride_eff = (out_stride > 0) ? out_stride : H;
+            const bool band_sh_inline = use_l2_shared_band && !shared_precomputed_for_overlap;
+            if (band_sh_inline) {
+                float* sh_dst = (use_w2_inplace || use_w2_p15l_l2pin)
+                    ? (d_dst_f32 + (nt0 * 256 - out_cbase))
+                    : d_moe_out_band_;
+                const int sh_c_stride = (use_w2_inplace || use_w2_p15l_l2pin) ? dst_stride_eff : (cur_nt * 256);
+                if (!check_cuda(launch_linear_fp8_prequant(
+                        d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, sh_dst, false,
+                        M, cur_nt * 256, I_shared, nt0 * 256, 0, stream_,
+                        1, 0, 0, sh_c_stride, 0, 0, nullptr, nullptr, /*c_evict_last=*/true, force_prefill_kernels),
+                        "run_moe_sublayer c4 inline shared_w2", err_out)) {
+                    return false;
+                }
+            }
+            const float* sh_ptr = (run_shared && !band_sh_inline) ? d_shared_out_ : nullptr;
+            if (use_w2_p15l_l2pin) {
+                // Pass 15L/15Q: Hardware Persisting L2 Pinning (up to 18 MiB on GB10) + batched fence.acq_rel.gpu!
+                // - When destination band itself is contiguous and fits in persisting L2 (<= 18 MiB), pin d_dst_f32 in-place.
+                // - When M < 16384 and in-place already fits in 24 MiB L2 (nt_group <= 16 MiB), stay INPLACE_DST=true
+                //   (batched fence.acq_rel.gpu, avoiding extra 2x DRAM round-trip + keeping full 24 MiB L2 for act_fp8/shared!).
+                // - When M >= 16384 (strided d_dst_f32 >= 320 MiB overflows L2), pin contiguous cyclic d_moe_out_band_ (16 MiB)!
+                const size_t dst_band_bytes = static_cast<size_t>(M) * static_cast<size_t>(dst_stride_eff) * sizeof(float);
+                const bool pin_inplace =
+                    use_w2_inplace && (dst_stride_eff == cur_nt * 256) && (dst_band_bytes <= l2_persist_max_bytes_);
+                const bool use_cyclic_pin = !pin_inplace && (!use_w2_inplace || M >= 16384);
+                if (pin_inplace) {
+                    ensure_w2_l2_pin_limit(dst_band_bytes);
+                    StreamL2PolicyGuard l2_pin(stream_, d_dst_f32, dst_band_bytes,
+                                               l2_persist_cur_bytes_, l2_policy_max_win_bytes_);
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<64, 256, true, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<64, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, cur_nt);
+                    } else {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<128, 256, true, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<128, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, cur_nt);
+                    }
+                } else if (!use_cyclic_pin) {
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<64, 256, true, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<64, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, 0);
+                    } else {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<128, 256, true, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<128, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, 0);
+                    }
+                } else {
+                    const int grp = std::min(4, ds41_w2_p15l_nt_group(M, cur_nt, 256, 0));
+                    const size_t band_pin_bytes = static_cast<size_t>(M) * static_cast<size_t>(grp) * 256u * sizeof(float);
+                    used_cyclic_out_band = true;
+                    if (band_pin_bytes > cyclic_out_band_bytes) cyclic_out_band_bytes = band_pin_bytes;
+                    ensure_w2_l2_pin_limit(band_pin_bytes);
+                    StreamL2PolicyGuard l2_pin(stream_, d_moe_out_band_, band_pin_bytes,
+                                               l2_persist_cur_bytes_, l2_policy_max_win_bytes_);
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<64, 256, false, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<64, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, grp);
+                    } else {
+                        rt_prefill_moe_w2_p15l_ldmat_kernel<128, 256, false, false>
+                            <<<band_sm_count, 512, ds41_w2_p15l_smem_bytes<128, 256, false>(), stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline, grp);
+                    }
+                }
+            } else if (use_w2_p13e) {
+                if (use_w2_inplace) {
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_p13e_kernel<64, true><<<band_sm_count, 512, 49152, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    } else {
+                        rt_prefill_moe_w2_p13e_kernel<128, true><<<band_sm_count, 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    }
+                } else {
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_p13e_kernel<64, false><<<band_sm_count, 512, 49152, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    } else {
+                        rt_prefill_moe_w2_p13e_kernel<128, false><<<band_sm_count, 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    }
+                }
+            } else if (use_w2_inplace) {
+                if (a4_m_tile == 64) {
+                    rt_prefill_moe_w2_c4_opt_kernel<64, true><<<band_sm_count, 512, 49152, stream_>>>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                } else {
+                    rt_prefill_moe_w2_c4_opt_kernel<128, true><<<band_sm_count, 512, 65536, stream_>>>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                }
+            } else if (use_w2_opt) {
+                if (a4_m_tile == 64) {
+                    rt_prefill_moe_w2_c4_opt_kernel<64, false><<<band_sm_count, 512, 49152, stream_>>>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                } else {
+                    rt_prefill_moe_w2_c4_opt_kernel<128, false><<<band_sm_count, 512, 65536, stream_>>>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_,
+                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                }
+            } else if (a4_m_tile == 64) {
+                rt_moe_prefill_w2_c4_k128_kernel<64><<<band_sm_count, 512, 49152, stream_>>>(
+                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                    H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+            } else {
+                rt_moe_prefill_w2_c4_k128_kernel<128><<<band_sm_count, 512, 65536, stream_>>>(
+                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                    H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+            }
+            return true;
+        };
+
+        if (do_direct_mr_tx) {
+            // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX + In-Band L2-Hot shared_w2!
+            //   - Slots 0..4 stay 100% inside contiguous `cudaMalloc` `d_moe_out_band_` (<= 16 MiB L2-hot).
+            //   - Slot 5 writes remote quarters directly to registered `ring_tx` (deleting 503 MB/L stage copy!)
+            //     and local quarter to compact `d_local_q_bd` (1/4 size!).
+            //   - `w2_direct_mr_wait_reduce` writes directly into strided `d_sub_out_bf16_` (deleting band stitch!).
+            const int dmr_bands    = direct_mr_plan.num_bands;
+            const int dmr_tpb      = direct_mr_plan.tiles_per_band;
+            const int dmr_bcols    = direct_mr_plan.band_cols;
+            const int dmr_sub_nt   = direct_mr_plan.sub_nt;
+            const int dmr_q_rows   = direct_mr_plan.q_rows;
+            const size_t dmr_q_el  = direct_mr_plan.q_elems;
+            const int overlap_sm_count = std::max(1, sm_count - w2_overlap_sm_reserve);
+            const bool band_sh_inline = use_l2_shared_band && !shared_precomputed_for_overlap;
+            const float* sh_ptr = (run_shared && !band_sh_inline) ? d_shared_out_ : nullptr;
+            const auto* ring_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
+
+            int ctr_idx = 0;
+
+            const int dmr_c4_off   = direct_mr_plan.c4_trim_off;
+            const bool dmr_lag1 =
+                (dmr_bands >= 2) &&
+                (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
+            const bool use_ced_w2_p18b =
+                (!use_ced_w2_p24b) &&
+                sp_cyclic4 && (dmr_c4_off >= 0) && (d_moe_sparse_ei_ != nullptr) && (d_shared_out_ != nullptr) &&
+                ds41::ced_w2_p18b::should_use_ced_w2_stream_p18b(
+                    M, H, I_rank, dmr_bcols, cfg_.max_batch_tokens,
+                    ds41::ced_w2_p18b::env_ced_w2_stream_p18b(),
+                    ds41::ced_w2_p18b::env_ced_w2_stream_min_m(),
+                    ds41::ced_w2_p18b::env_ced_w2_stream_max_m());
+            const int ced_sub_cols = use_ced_w2_p18b
+                ? ds41::ced_w2_p18b::select_slot_sub_cols(M, cfg_.max_batch_tokens, dmr_bcols)
+                : 0;
+            const int ced_max_dt = use_ced_w2_p18b
+                ? std::min(4096, std::max(1, (M * kTopK) / 33 + 64))
+                : 0;
+            const bool persist_m32 = use_ced_w2_p24b && ds41::ced_w2_p24b::env_p42d_persist_m32();
+            const bool pair_m32 = use_ced_w2_p24b &&
+                (persist_m32 || ds41::p37b::enabled("DS41_CED_W2_P24B_PAIR_M32", true));
+            if (!use_ced_w2_p24b &&
+                !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb dmr work_ctr memset", err_out)) {
+                return false;
+            }
+            if (use_ced_w2_p24b) {
+                rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_expert_offs_, d_num_active_,
+                    ds41::ced_w2_p24b::task_rows(M, pair_m32, persist_m32), 4096,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
+            } else if (use_ced_w2_p18b) {
+                rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_expert_offs_, num_active, 32, 128, 4096,
+                    d_moe_sparse_ei_, d_moe_num_sparse_,
+                    d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                    d_moe_work_ctr_ + 28);
+            }
+            const bool use_tma_w2_sb = (!use_ced_w2_p18b && a4_m_tile == 128) && ds41::prefill_moe_tma::can_use_moe_tma_w2(
+                M, H, I_rank, a4_m_tile, lw.experts.tma_w2_valid,
+                ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
+                reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
+            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128) &&
+                                     ds41::prefill_p24a::env_w2_p24a_enabled() && !use_tma_w2_sb;
+            // Both fused prefixes require the same aligned, in-band FP8 inputs.
+            const bool can_fuse_sh = ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
+                use_ced_w2_p24b || use_p24a_sb,
+                use_ced_w2_p24b ? ds41::ced_w2_p24b::env_p42d_fuse_shared()
+                                 : ds41::prefill_p24a::env_w2_p24a_fused_shared(),
+                run_shared, band_sh_inline, (sh_ptr != nullptr), 0,
+                M, H, I_shared, lw.shared_w2.rows, lw.shared_w2.cols,
+                reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
+                reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
+            const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
+            if (!ds41::prefill_p24a::prefill_w2_width_ok(I_rank, use_p24a_sb)) {
+                if (err_out) *err_out = "run_moe_sublayer: no tiled W2 kernel for expert width " + std::to_string(I_rank);
+                return false;
+            }
+            const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
+            if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
+                std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
+                             "dmr_w2=%s bands=%d cols=%d fuse_shared=%d persist_m32=%d\n", R, layer_id, M, int(use_p16h_hybrid_a4),
+                             use_ced_w2_p24b ? "p24b" : use_ced_w2_p18b ? "p18b" :
+                             use_p24a_sb ? "p24a" : use_tma_w2_sb ? "tma" : "p16b", dmr_bands, dmr_bcols,
+                             int(use_p42d_fused_sh), int(persist_m32));
+            }
+            const int sb_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+            const uint32_t sb_ring_slots = comm_.w2_direct_mr_ring_slots;
+            const bool sb_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
+                ds41::prefill_p24a::env_w2_decoupled_tx_unified(),
+                sb_decoupled_mode, /*resw2=*/false,
+                direct_mr_plan.valid, dmr_bands, dmr_q_el * sizeof(float),
+                comm_.w2_direct_mr_pairwise_min_bytes,
+                static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                sb_ring_slots);
+            const bool sb_decoupled_late_rx = sb_use_decoupled_tx && (sb_decoupled_mode >= 2);
+            const bool use_p24a_early_res = !sb_use_decoupled_tx && ds41::prefill_p24a::can_use_p24a_early_reserve(
+                ds41::prefill_p24a::env_w2_p24a_enabled(),
+                ds41::prefill_p24a::env_w2_p24a_early_reserve(),
+                static_cast<bool>(comm_.w2_direct_mr_reserve_tx_ahead), dmr_bands);
+            const size_t p24a_acc_bytes =
+                static_cast<size_t>(M) * static_cast<size_t>(std::min(dmr_tpb, dmr_sub_nt)) * 256u * sizeof(float);
+            const auto p24a_l2 = (!use_ced_w2_p18b && ds41::prefill_p24a::env_w2_p24a_enabled())
+                ? ds41::prefill_p24a::plan_p24a_l2_pin(
+                      p24a_acc_bytes, l2_persist_cur_bytes_, l2_policy_max_win_bytes_,
+                      ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
+                : ds41::prefill_p24a::P24aL2PinPlan{};
+
+            struct SbDmrTxPoisonGuard {
+                const std::function<void()>& poison;
+                bool armed = false;
+                ~SbDmrTxPoisonGuard() { if (armed && poison) poison(); }
+            } sb_dmr_poison_guard{comm_.poison_ring, false};
+
+            sb_dmr_poison_guard.armed = true;
+            if (!sb_use_decoupled_tx) {
+                if (!comm_.w2_direct_mr_reserve_tx(
+                        0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                        d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
+                    !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "sp_w2_tx_ev[0] record", err_out)) {
+                    if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx[0] failed";
+                    return false;
+                }
+                if (use_p24a_early_res) {
+                    float* d_local_q_1 = d_moe_out + dmr_q_el;
+                    if (!comm_.w2_direct_mr_reserve_tx_ahead(
+                            1u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                            d_local_q_1, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
+                        !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "sp_w2_tx_ev[1] ahead", err_out)) {
+                        if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead[1] failed";
+                        return false;
+                    }
+                }
+            }
+            {
+            StreamL2PolicyGuard p24a_l2_guard(
+                stream_,
+                p24a_l2.active ? static_cast<void*>(d_moe_out_band_) : nullptr,
+                p24a_l2.win_bytes, p24a_l2.pin_bytes, l2_policy_max_win_bytes_);
+            for (int b = 0; b < dmr_bands; ++b) {
+                const uint32_t bslot = sb_use_decoupled_tx
+                    ? (static_cast<uint32_t>(b) % sb_ring_slots)
+                    : static_cast<uint32_t>(b);
+                const int band_sm = (b == 0) ? sm_count : overlap_sm_count;
+                float* d_local_q_b = d_moe_out + static_cast<size_t>(b) * dmr_q_el;
+                const int nt_begin = b * dmr_tpb;
+                const int nt_end   = nt_begin + dmr_tpb;
+                const uint32_t desc_idx = sb_use_decoupled_tx ? 0u : static_cast<uint32_t>(b);
+                auto prepare_band_tx = [&](const char* wait_tag) -> bool {
+                    if (sb_use_decoupled_tx) {
+                        if (!sb_decoupled_late_rx && b >= static_cast<int>(sb_ring_slots)) {
+                            if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                            "sb wait rx_reuse_ev", err_out)) {
+                                return false;
+                            }
+                        }
+                        if (!comm_.w2_direct_mr_reserve_tx(
+                                0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem,
+                                direct_mr_plan.pad_zero_count, d_local_q_b, stream_,
+                                direct_mr_plan.pad_rank_mask)) {
+                            if (err_out && err_out->empty()) *err_out = "Direct-MR W2 Decoupled reserve_tx failed";
+                            return false;
+                        }
+                        return true;
+                    }
+                    return check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), wait_tag, err_out);
+                };
+                if (use_ced_w2_p24b) {
+                    const int band_c0 = b * dmr_bcols;
+                    if (band_sh_inline && !use_p42d_fused_sh) {
+                        if (!check_cuda(launch_linear_fp8_prequant(
+                                d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_moe_out_band_, false,
+                                M, dmr_bcols, I_shared, band_c0, 0, stream_,
+                                1, 0, 0, dmr_bcols, 0, 0, nullptr, nullptr, /*c_evict_last=*/true, force_prefill_kernels),
+                                "run_moe_sublayer dmr p24b inline shared_w2", err_out)) {
+                            return false;
+                        }
+                    }
+                    if (!prepare_band_tx("stream wait sp_w2_tx_ev p24b")) {
+                        return false;
+                    }
+                    uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
+                    auto launch_ced = [&](auto discard, auto pair, auto fuse) {
+                        ds41::ced_w2_p24b::rt_ced_w2_direct_mr_p24b_kernel<
+                            576, 2, 2, decltype(discard)::value, decltype(pair)::value, decltype(fuse)::value>
+                            <<<band_sm * 3, 128, 0, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                            H, band_c0, dmr_bcols, band_sh_inline,
+                            ring_ds, desc_idx, dmr_q_rows, dmr_c4_off, persist_m32,
+                            ds41::ced_w2_p24b::SharedW2{d_shared_act_fp8_, d_shared_act_sc_,
+                                                       lw.shared_w2.weight, lw.shared_w2.scale, M});
+                    };
+                    auto dispatch = [&](auto pair, auto fuse) {
+                        if (use_p16b_discard) launch_ced(std::true_type{}, pair, fuse);
+                        else launch_ced(std::false_type{}, pair, fuse);
+                    };
+                    if (use_p42d_fused_sh) {
+                        if (pair_m32) dispatch(std::true_type{}, std::true_type{});
+                        else dispatch(std::false_type{}, std::true_type{});
+                    } else {
+                        if (pair_m32) dispatch(std::true_type{}, std::false_type{});
+                        else dispatch(std::false_type{}, std::false_type{});
+                    }
+                } else if (use_ced_w2_p18b && ced_sub_cols >= 256) {
+                    const int band_c0 = b * dmr_bcols;
+                    const int subs_per_band = dmr_bcols / ced_sub_cols;
+                    for (int sb = 0; sb < subs_per_band; ++sb) {
+                        const int sub_c0 = band_c0 + sb * ced_sub_cols;
+                        const float* comb_sh_ptr = sh_ptr;
+                        int comb_sh_stride = 0;
+                        int comb_sh_cbase  = 0;
+                        if (band_sh_inline) {
+                            if (!check_cuda(launch_linear_fp8_prequant(
+                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
+                                    M, ced_sub_cols, I_shared, sub_c0, 0, stream_,
+                                    1, 0, 0, ced_sub_cols, 0, 0, nullptr, nullptr, /*c_evict_last=*/true, force_prefill_kernels),
+                                    "run_moe_sublayer dmr p18b inline shared_w2", err_out)) {
+                                return false;
+                            }
+                            comb_sh_ptr    = d_shared_out_;
+                            comb_sh_stride = ced_sub_cols;
+                            comb_sh_cbase  = sub_c0;
+                        }
+                        uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
+                        ds41::ced_w2_p18b::rt_ced_w2_sparse_slot_p18b_kernel<576, 2, 2>
+                            <<<band_sm * 3, 128, 0, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_, d_moe_sparse_ei_, d_moe_num_sparse_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            d_moe_out_band_, ctr_ptr, H, sub_c0, ced_sub_cols);
+                        ds41::ced_w2_p18b::rt_ced_w2_dense_slot_p18b_kernel<128, 256>
+                            <<<dim3(ced_sub_cols / 256, ced_max_dt), 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            d_moe_out_band_, H, sub_c0, ced_sub_cols);
+                        if (sb == 0) {
+                            if (!prepare_band_tx("stream wait sp_w2_tx_ev p18b")) {
+                                return false;
+                            }
+                        }
+                        if (use_p16b_discard) {
+                            ds41::ced_w2_p18b::rt_ced_w2_slot6_combine_p18b_kernel<true, true>
+                                <<<M, ced_sub_cols / 4, 0, stream_>>>(
+                                d_moe_out_band_, comb_sh_ptr, d_local_q_b,
+                                M, H, sub_c0, ced_sub_cols, dmr_bcols, band_c0,
+                                ring_ds, desc_idx, dmr_q_rows, dmr_c4_off,
+                                comb_sh_stride, comb_sh_cbase);
+                        } else {
+                            ds41::ced_w2_p18b::rt_ced_w2_slot6_combine_p18b_kernel<true, false>
+                                <<<M, ced_sub_cols / 4, 0, stream_>>>(
+                                d_moe_out_band_, comb_sh_ptr, d_local_q_b,
+                                M, H, sub_c0, ced_sub_cols, dmr_bcols, band_c0,
+                                ring_ds, desc_idx, dmr_q_rows, dmr_c4_off,
+                                comb_sh_stride, comb_sh_cbase);
+                        }
+                    }
+                } else {
+                for (int nt0 = nt_begin; nt0 < nt_end; nt0 += dmr_sub_nt) {
+                    const int cur_nt = std::min(dmr_sub_nt, nt_end - nt0);
+                    if (band_sh_inline && !use_p24a_fused_sh) {
+                        if (!check_cuda(launch_linear_fp8_prequant(
+                                d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_moe_out_band_, false,
+                                M, cur_nt * 256, I_shared, nt0 * 256, 0, stream_,
+                                1, 0, 0, cur_nt * 256, 0, 0, nullptr, nullptr, /*c_evict_last=*/true, force_prefill_kernels),
+                                "run_moe_sublayer dmr inline shared_w2", err_out)) {
+                            return false;
+                        }
+                    }
+                    if (nt0 == nt_begin) {
+                        if (!prepare_band_tx("stream wait sp_w2_tx_ev")) {
+                            return false;
+                        }
+                    }
+                    uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
+                    if (a4_m_tile == 64) {
+                        if (use_p16b_discard) {
+                            rt_prefill_moe_w2_p16b_kernel<64, false, true, true><<<band_sm, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                        } else {
+                            rt_prefill_moe_w2_p16b_kernel<64, false, true, false><<<band_sm, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                        }
+                    } else if (use_p24a_sb) {
+                        auto launch_p24a = [&](auto discard, auto fused, auto fresh, auto inter_w) {
+                            constexpr bool kFused = decltype(fused)::value;
+                            auto run = [&](auto tx) {
+                                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, kFused, false, false, decltype(tx),
+                                                             decltype(fresh)::value, false, false, decltype(inter_w)::value>
+                                    <<<band_sm, 512, 65536, stream_>>>(
+                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    kFused ? nullptr : sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, !kFused && band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
+                                    kFused ? d_shared_act_fp8_ : nullptr, kFused ? d_shared_act_sc_ : nullptr,
+                                    kFused ? lw.shared_w2.weight : nullptr, kFused ? lw.shared_w2.scale : nullptr,
+                                    kFused ? M : 0, 0, tiled_768 && ds41::p37b::reuse_w2_weights());
+                            };
+                            if constexpr (ds41::prefill_moe::tile_world(decltype(inter_w)::value) == 3) {
+                                if (sp_cyclic4) return run(P24aCyclic3Tx{});
+                            }
+                            run(P24aRawTx{});
+                        };
+                        ds41::prefill_p24a::dispatch_p24a_band(
+                            use_p16b_discard, use_p24a_fused_sh, /*fresh=*/false, I_rank, launch_p24a);
+                    } else {
+                        if (use_p16b_discard) {
+                            if (!use_tma_w2_sb || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, true, 0>(
+                                    d_moe_act_fp8_, d_moe_act_sc_, static_cast<size_t>(M) * kTopK,
+                                    d_expert_rows_, d_pair_slot_, d_expert_offs_, d_active_exp_,
+                                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    lw.experts.d_w2_tmaps, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    lw.experts.w2_stack_tmap, lw.experts.w2_stack_valid,
+                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                    band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
+                                rt_prefill_moe_w2_p16b_kernel<128, false, true, true><<<band_sm, 512, 65536, stream_>>>(
+                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                            }
+                        } else {
+                            if (!use_tma_w2_sb || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, false, 0>(
+                                    d_moe_act_fp8_, d_moe_act_sc_, static_cast<size_t>(M) * kTopK,
+                                    d_expert_rows_, d_pair_slot_, d_expert_offs_, d_active_exp_,
+                                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    lw.experts.d_w2_tmaps, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    lw.experts.w2_stack_tmap, lw.experts.w2_stack_valid,
+                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                    band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
+                                rt_prefill_moe_w2_p16b_kernel<128, false, true, false><<<band_sm, 512, 65536, stream_>>>(
+                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                            }
+                        }
+                    }
+                }
+                }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer W2 producer launch", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
+                if (sb_use_decoupled_tx) {
+                    if (sb_decoupled_late_rx && b >= static_cast<int>(sb_ring_slots)) {
+                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                        "sb wait late rx_reuse_ev", err_out)) {
+                            return false;
+                        }
+                    }
+                    if (b + 1 == dmr_bands && dmr_bands >= static_cast<int>(sb_ring_slots)) {
+                        const uint32_t next_bslot = (bslot + 1u) % sb_ring_slots;
+                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[next_bslot], 0),
+                                        "sb wait tail rx_reuse_ev", err_out)) {
+                            return false;
+                        }
+                    }
+                    ++comm_seq_;
+                    if (!comm_.w2_direct_mr_signal_tx_decoupled(dmr_q_el, stream_, 0u, bslot)) {
+                        if (err_out) *err_out = "Direct-MR W2 Decoupled signal_tx failed";
+                        return false;
+                    }
+                    if (!check_cuda(cudaEventRecord(sp_w2_ev_[bslot], stream_), "sb dec w2_ev record", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[bslot], 0),
+                                    "comm_stream wait sb dec w2_ev", err_out)) {
+                        return false;
+                    }
+                    if (!comm_.w2_direct_mr_wait_reduce_band(
+                            d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
+                            dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, bslot)) {
+                        if (err_out) *err_out = "Direct-MR W2 Decoupled wait_reduce_band failed";
+                        return false;
+                    }
+                    if (!check_cuda(cudaEventRecord(sp_w2_tx_ev_[bslot], comm_stream_),
+                                    "sb dec rx_reuse_ev record", err_out)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev dmr record", err_out) ||
+                    !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev dmr", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
+                ++comm_seq_;
+                if (!comm_.w2_direct_mr_signal_tx(dmr_q_el, comm_stream_, desc_idx)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    if (err_out) *err_out = "Direct-MR W2 signal_tx failed";
+                    return false;
+                }
+                if (use_p24a_early_res) {
+                    if (b + 2 < dmr_bands) {
+                        float* d_local_q_ahead = d_moe_out + static_cast<size_t>(b + 2) * dmr_q_el;
+                        if (!comm_.w2_direct_mr_reserve_tx_ahead(
+                                static_cast<uint32_t>(b + 2), dmr_q_el,
+                                direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                                d_local_q_ahead, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
+                            !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 2], comm_stream_), "sp_w2_tx_ev ahead", err_out)) {
+                            if (comm_.poison_ring) comm_.poison_ring();
+                            if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead failed";
+                            return false;
+                        }
+                    }
+                } else if (b + 1 < dmr_bands) {
+                    float* d_local_q_next = d_moe_out + static_cast<size_t>(b + 1) * dmr_q_el;
+                    if (!comm_.w2_direct_mr_reserve_tx(
+                            static_cast<uint32_t>(b + 1), dmr_q_el,
+                            direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                            d_local_q_next, comm_stream_, direct_mr_plan.pad_rank_mask) ||
+                        !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 1], comm_stream_), "sp_w2_tx_ev record", err_out)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx failed";
+                        return false;
+                    }
+                }
+                if (!dmr_lag1) {
+                    if (!comm_.w2_direct_mr_wait_reduce(
+                            d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
+                            dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        if (err_out) *err_out = "Direct-MR W2 wait_reduce failed";
+                        return false;
+                    }
+                } else if (b > 0) {
+                    float* d_local_q_prev = d_moe_out + static_cast<size_t>(b - 1) * dmr_q_el;
+                    if (!comm_.w2_direct_mr_wait_reduce(
+                            d_local_q_prev, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
+                            dmr_q_el, H, dmr_bcols, (b - 1) * dmr_bcols, 0, comm_stream_, 1ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        if (err_out) *err_out = "Direct-MR W2 wait_reduce(lag1) failed";
+                        return false;
+                    }
+                }
+            }
+            }
+            if (dmr_lag1 && !sb_use_decoupled_tx) {
+                const int last_b = dmr_bands - 1;
+                float* d_local_q_last = d_moe_out + static_cast<size_t>(last_b) * dmr_q_el;
+                if (!comm_.w2_direct_mr_wait_reduce(
+                        d_local_q_last, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
+                        dmr_q_el, H, dmr_bcols, last_b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    if (err_out) *err_out = "Direct-MR W2 wait_reduce(drain) failed";
+                    return false;
+                }
+            }
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr", err_out)) {
+                if (comm_.poison_ring) comm_.poison_ring();
+                return false;
+            }
+            if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev dmr record", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev dmr", err_out)) {
+                return false;
+            }
+            if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out)) {
+                return false;
+            }
+            sb_dmr_poison_guard.armed = false;
+            return true;
+        }
+        if (do_sp_w2_overlap) {
+            const int tiles_per_col_band = n_tiles256 / num_sp_bands; // 5 (4x1280), 4 (5x1024 @ 4K), or 2 (10x512 @ 8K)
+            const int band_cols = tiles_per_col_band * 256;
+            const int overlap_sm_count = std::max(1, sm_count - w2_overlap_sm_reserve);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb staged work_ctr memset", err_out)) {
+                return false;
+            }
+            int ctr_idx = 0;
+            // Pass 11B/12H: Interleave Band b W2 (Band 0 @ 48 SMs, Bands 1..N-1 @ 44 SMs) and Band b RS
+            // inside the same loop so comm_stream_ immediately overlaps Band b RS with Band b+1 W2!
+            // Generalized 16 MiB L2 W2 bands: 4x1280 (M<=3276), 5x1024 (M<=4096), 10x512 (M<=8192)!
+            const bool w2_band_sublaunch = []() noexcept -> bool {
+                const char* e = std::getenv("DS41_W2_BAND_SUBLAUNCH");
+                return (e && e[0] != '\0' && std::atoi(e) != 0);
+            }();
+            const bool band_sh_inline_ovl = use_l2_shared_band && !shared_precomputed_for_overlap;
+            const bool allow_single_band_launch =
+                use_w2_inplace &&
+                ((w2_band_sublaunch || band_sh_inline_ovl)
+                     ? (tiles_per_col_band <= nt_per_band)
+                     : (use_w2_p13e ? (tiles_per_col_band <= 5) : (tiles_per_col_band <= nt_per_band)));
+            for (int b = 0; b < num_sp_bands; ++b) {
+                const int band_sm = (b == 0) ? sm_count : overlap_sm_count;
+                float* d_band_f32 = d_moe_out + static_cast<size_t>(b) * static_cast<size_t>(M_pad) * band_cols;
+                const int nt_begin = b * tiles_per_col_band;
+                const int nt_end   = nt_begin + tiles_per_col_band;
+                if (allow_single_band_launch) {
+                    // Pass 14D/15J: Single in-place band launch when p13e's internal adaptive nt_group
+                    // handles L2 residency (nt_group=1 @ M=16K, 2 @ 8K, 3 @ 4K; 0.21 ms/L faster than sub-launch
+                    // on GB10 silicon!), or when tiles_per_col_band <= nt_per_band!
+                    if (!launch_c4_band(nt_begin, tiles_per_col_band, d_band_f32, band_cols, b * band_cols, d_moe_work_ctr_ + (ctr_idx++), band_sm)) {
+                        return false;
+                    }
+                } else {
+                    for (int nt0 = nt_begin; nt0 < nt_end; nt0 += nt_per_band) {
+                        const int cur_nt = std::min(nt_per_band, nt_end - nt0);
+                        if (!launch_c4_band(nt0, cur_nt, d_band_f32, band_cols, b * band_cols, d_moe_work_ctr_ + (ctr_idx++), band_sm)) {
+                            return false;
+                        }
+                    }
+                }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer staged W2 producer launch", err_out)) {
+                    return false;
+                }
+                if (M_pad > M) {
+                    if (!check_cuda(cudaMemsetAsync(
+                            d_band_f32 + static_cast<size_t>(M) * band_cols, 0,
+                            static_cast<size_t>(M_pad - M) * band_cols * sizeof(float), stream_),
+                            "run_moe_sublayer staged pad memset", err_out)) {
+                        return false;
+                    }
+                }
+                if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev record", err_out) ||
+                    !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev", err_out)) {
+                    return false;
+                }
+                __nv_bfloat16* d_band_bf16 = d_sub_out_band_bf16_ + static_cast<size_t>(b) * static_cast<size_t>(M_sp_stride) * band_cols;
+                if (!run_sp_reducescatter_f32_to_bf16(
+                        d_band_f32, d_band_bf16, static_cast<size_t>(M_pad) * band_cols, comm_stream_, err_out)) {
+                    return false;
+                }
+                if (use_discard_l2) {
+                    ds41::prefill_p15o::launch_p15o_discard_l2_range(
+                        d_band_f32, static_cast<size_t>(M_pad) * static_cast<size_t>(band_cols) * sizeof(float), comm_stream_);
+                }
+            }
+            if (use_discard_l2 && (used_cyclic_out_band || shared_precomputed_for_overlap)) {
+                ds41::prefill_p15o::launch_p15o_discard_dead_moe_buffers(
+                    used_cyclic_out_band ? d_moe_out_band_ : nullptr,
+                    used_cyclic_out_band ? cyclic_out_band_bytes : 0u,
+                    shared_precomputed_for_overlap ? d_shared_out_ : nullptr,
+                    shared_precomputed_for_overlap ? (static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float)) : 0u,
+                    nullptr, 0u,
+                    stream_);
+            }
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_a4c4_sp_overlap", err_out)) return false;
+            if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev record", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev", err_out)) {
+                return false;
+            }
+            rt_sp_stitch_nbands_bf16_kernel<<<dim3((H / 8 + 255) / 256, M_sp_stride), 256, 0, stream_>>>(
+                d_sub_out_band_bf16_, d_sub_out_bf16_, M_sp_stride, band_cols, num_sp_bands);
+            if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+            return check_cuda(cudaGetLastError(), "rt_sp_stitch_nbands_bf16_kernel", err_out);
+        }
+        if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_),
+                        "run_moe_sublayer a4c4 work_ctr memset", err_out)) {
+            return false;
+        }
+        int ctr_idx = 0;
+        for (int nt0 = 0; nt0 < n_tiles256; nt0 += nt_per_band) {
+            const int cur_nt = std::min(nt_per_band, n_tiles256 - nt0);
+            if (!launch_c4_band(nt0, cur_nt, d_moe_out, 0, 0, d_moe_work_ctr_ + (ctr_idx++), sm_count)) {
+                return false;
+            }
+        }
+        if (use_discard_l2) {
+            const bool sh_dead_sep = run_shared && (!use_l2_shared_band || shared_precomputed_for_overlap) && (d_shared_out_ != nullptr);
+            if (used_cyclic_out_band || sh_dead_sep) {
+                ds41::prefill_p15o::launch_p15o_discard_dead_moe_buffers(
+                    used_cyclic_out_band ? d_moe_out_band_ : nullptr,
+                    used_cyclic_out_band ? cyclic_out_band_bytes : 0u,
+                    sh_dead_sep ? d_shared_out_ : nullptr,
+                    sh_dead_sep ? (static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float)) : 0u,
+                    nullptr, 0u,
+                    stream_);
+            }
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+
+        if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_a4c4", err_out)) return false;
+        if (sp_active) {
+            return finish_sp_moe_rs();
+        }
+        // Consumer (`rt_mhc_post_update*`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
+        arm_next_layer_wait_l2pf();
+        if (skip_allreduce) return true;
+        ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+            &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+    }
+
+    // 4. Decode / Small-M / Generic Exact-1214 MXFP8xMXFP4 W1+W3 + W2!
+    prof_start();
+    const int max_active = std::min(M * kTopK, kNumRoutedExperts);
+    if (use_p13c_decode_moe) {
+        // Pass 13C/14D/15J: 0-ULP batch-invariant MoE kernels across M=1..640 (CUDA Graph safe for M<=96):
+        //   - launch_decode_w1w3_p13c (k16seq for M=1; k32pp 512B burst for M=2..640)
+        //   - launch_decode_w2_fused_combine_p13c (in-place ticket-ordered canonical combine directly into d_moe_out)
+        const auto w2_path = ds41::moe_w2::w2_path(use_lpt_pair, use_wormhole_w2);
+        if (!ds41::moe_w2::has_w2_kernel(w2_path, I_rank)) {
+            if (err_out) {
+                *err_out = std::string("run_moe_sublayer: the ") + ds41::moe_w2::w2_path_name(w2_path) +
+                           " W2 has no kernel for expert width " + std::to_string(I_rank);
+            }
+            return false;
+        }
+        // A launcher without a kernel for the width launches nothing and only its return value says so.
+        cudaError_t launch_err = cudaSuccess;
+        auto launched = [&launch_err](cudaError_t e) { if (launch_err == cudaSuccess) launch_err = e; };
+        if (!sp_active && !force_prefill_kernels && M >= 2 && M <= 4 && env_gate_sep()) {
+            rt_gate_sep_nop_kernel<<<1, 1, 0, stream_>>>();
+        }
+        if (M >= 128) {
+            // rt_moe_pack_csr_scan_kernel (M>=128) does not reset d_moe_work_ctr_; zero slots [0, 1] explicitly!
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_),
+                            "run_moe_sublayer p13c work_ctr memset", err_out)) {
+                return false;
+            }
+        }
+        if (use_wormhole_w2) {
+            if (!comm_.wormhole_begin_op(M, wh_w2_high_m, /*use_pdl=*/false, stream_)) {
+                if (err_out) *err_out = "TP4 Wormhole MoE W2 begin_op failed";
+                return false;
+            }
+        }
+        bool lpt_dmr_1w_armed = false;
+        bool lpt_dmr_1w_use_rsag = false;
+        if (use_lpt_pair) {
+            ds41::decode_moe_lpt::LptDirectMrSink lpt_dmr_sink{};
+            if (use_lpt_wormhole_2w) {
+                lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::WORMHOLE_2WAVE;
+                lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                lpt_dmr_sink.wave_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                lpt_dmr_sink.flags     = comm_.direct_mr_ring_flags;
+                lpt_dmr_sink.M         = M;
+                lpt_dmr_sink.w0_cols   = lpt_wh_w0_cols;
+            } else if (use_mesh3_2wave) {
+                lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::MESH3_2WAVE;
+                lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                lpt_dmr_sink.wave_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                lpt_dmr_sink.flags     = comm_.direct_mr_ring_flags;
+                lpt_dmr_sink.M         = M;
+                lpt_dmr_sink.w0_cols   = ds41::tp3_moe_2wave::kW0Cols;
+            } else if (comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
+                       (H == ds41::comm::kRingWormholeHiddenSize) && tp_policy_.direct_mr &&
+                       (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
+                       (comm_.direct_mr_ring_dev_state != nullptr) &&
+                       static_cast<bool>(comm_.direct_mr_select_op) &&
+                       static_cast<bool>(comm_.direct_mr_finish_allreduce_f32) &&
+                       (!skip_allreduce || static_cast<bool>(comm_.direct_mr_finish_fused_mhc_epilogue))) {
+                uint32_t dmr_op = 0u, dmr_flags = 0u;
+                if (comm_.direct_mr_select_op(
+                        static_cast<size_t>(M) * H, /*bf16_ag_exact=*/true, comm::RingArSite::Moe, dmr_op, dmr_flags)) {
+                    lpt_dmr_1w_armed = true;
+                    lpt_dmr_1w_use_rsag =
+                        (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
+                    lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::DIRECT_MR_1WAVE;
+                    lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                    lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                    lpt_dmr_sink.op        = static_cast<ds41::comm::GpuDirectRingOp>(dmr_op);
+                    lpt_dmr_sink.flags     = dmr_flags |
+                        p38a::preload_hint(M, skip_allreduce, ds41::pdl_epilogue::pdl_enabled_for_m(M));
+                    lpt_dmr_sink.M         = M;
+                }
+            }
+            // The input event forks s_aux_. Only W2 consumes its result.
+            // Keep the fused path when there is no auxiliary work to hide.
+            const bool split = wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
+            if (c1_moe_pdl_redasync_fatal_) {
+                if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+                return false;
+            }
+            ds41::decode_moe_lpt::LptPdlRedAsyncCtx pdl_ra{};
+            if (split && c1_moe_pdl_redasync_ && s_w2_ != nullptr &&
+                ev_shared_done_ != nullptr && layer_id >= 0 && layer_id < kNumLayers) {
+                pdl_ra.s_w2         = s_w2_;
+                pdl_ra.ev_csr_ready = ev_csr_ready_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_sh_done   = ev_shared_done_;
+                pdl_ra.ev_w1w3_pdl  = ev_w1w3_pdl_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_w2_done   = ev_w2_done_[static_cast<size_t>(layer_id)];
+                pdl_ra.fatal_out    = &c1_moe_pdl_redasync_fatal_;
+            }
+            if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
+                split, finish_shared,
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                d_expert_offs_, d_active_exp_, num_active,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_act_fp8_, d_moe_act_sc_,
+                run_shared ? d_shared_out_ : nullptr, d_moe_pair_out_, d_moe_out,
+                d_moe_ticket_, d_moe_lpt_state_,
+                M, H, I_rank, sm_count_, stream_, -1,
+                /*d_shared_done_flag=*/nullptr,
+                ds41::decode_moe_lpt::prompt_mode(extend_lpt,
+                    ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default()),
+                lpt_dmr_sink, -1, -1, -1, c1_opts, pdl_ra)) {
+                if (c1_moe_pdl_redasync_fatal_) {
+                    decode_graphs_.invalidate_all();
+                }
+                if (err_out && err_out->empty()) *err_out = "launch_decode_moe_lpt_ordered failed";
+                return false;
+            }
+            // Keep the shared join and both projections together in the fused interval.
+            if (op_prof_) prof_end(op_prof_->moe_combine_ms);
+        } else {
+            const bool use_p16h_hybrid_p13c =
+                (!m192_on(m192::kOneW1W3, M, force_prefill_kernels, sp_active)) &&
+                (!use_decode_moe_lpt_pre) && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() &&
+                (M >= 160 && M <= 2560) && shape_a4_ok && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
+            if (use_decode_moe_lpt_pre) {
+                launched(ds41::decode_moe_lpt::launch_decode_w1w3_lpt(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, M, H, I_rank, sm_count_,
+                    num_active, d_moe_work_ctr_ + 0, stream_, -1, extend_lpt));
+            } else if (use_p16h_hybrid_p13c) {
+                rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_expert_offs_, num_active, 16, 128, 4096,
+                    d_moe_sparse_ei_, d_moe_num_sparse_,
+                    d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                    d_moe_work_ctr_ + 0);
+                launched(ds41::decode_moe_opt::launch_decode_w1w3_p13c(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, M, H, I_rank, sm_count_,
+                    d_moe_num_sparse_, d_moe_work_ctr_ + 0, stream_, -1, d_moe_sparse_ei_));
+                const int max_dt = std::min(4096, std::max(1, (M * kTopK) / 17 + 32));
+                rt_prefill_moe_w1w3_a4_opt_kernel<128><<<dim3(I_rank / 96, max_dt), 384, 57344, stream_>>>(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+            } else {
+                launched(ds41::decode_moe_opt::launch_decode_w1w3_p13c(
+                    d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, M, H, I_rank, sm_count_,
+                    num_active, d_moe_work_ctr_ + 0, stream_));
+            }
+            // W2 would combine whatever activations the previous pass left behind.
+            if (!check_cuda(launch_err, "run_moe_sublayer_p13c w1w3", err_out)) return false;
+            if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+
+            // Wait on overlapped Shared Expert (or run it serially) BEFORE fused-combine W2 reads d_shared_out_!
+            prof_start();
+            if (!finish_shared()) return false;
+            if (op_prof_) prof_end(op_prof_->moe_shared_ms);
+
+            prof_start();
+            if (use_wormhole_w2) {
+                auto* wh_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.wormhole_ring_ctrl_dev);
+                const auto* wh_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.wormhole_ring_dev_state);
+                auto* wh_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                if (wh_w2_high_m) {
+                    launched(ds41::wormhole::launch_decode_w2_wormhole_p15o<ds41::wormhole::WormholeTxLayout::WAVE_SUBQ_MAJOR>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        d_expert_rows_, d_pair_slot_, run_shared ? d_shared_out_ : nullptr,
+                        d_moe_out, d_moe_ticket_, d_moe_work_ctr_ + 1,
+                        M, I_rank, H, sm_count_, stream_,
+                        wh_ctrl, wh_ds, wh_sync, /*poll_shared_wave=*/false));
+                } else {
+                    launched(ds41::wormhole::launch_decode_w2_wormhole_p15o<ds41::wormhole::WormholeTxLayout::WAVE_MAJOR>(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        d_expert_rows_, d_pair_slot_, run_shared ? d_shared_out_ : nullptr,
+                        d_moe_out, d_moe_ticket_, d_moe_work_ctr_ + 1,
+                        M, I_rank, H, sm_count_, stream_,
+                        wh_ctrl, wh_ds, wh_sync, /*poll_shared_wave=*/false));
+                }
+            } else {
+                launched(ds41::decode_moe_opt::launch_decode_w2_fused_combine_p13c(
+                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                    d_expert_rows_, d_pair_slot_, run_shared ? d_shared_out_ : nullptr,
+                    d_moe_out, d_moe_ticket_, d_moe_work_ctr_ + 1,
+                    M, I_rank, H, sm_count_, stream_,
+                    -1, nullptr, nullptr));
+            }
+            if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+        }
+
+        launched(cudaGetLastError());
+        if (!check_cuda(launch_err, "run_moe_sublayer_p13c", err_out)) return false;
+        if (sp_active) {
+            return finish_sp_moe_rs();
+        }
+        arm_next_layer_wait_l2pf(lpt_dmr_1w_armed ? p38a::Direct :
+            ((use_lpt_wormhole_2w || use_mesh3_2wave || use_wormhole_w2) ? p38a::Waves : 0u));
+        if (use_lpt_wormhole_2w || use_mesh3_2wave) {
+            if (skip_allreduce) {
+                if (wormhole_2wave_armed_out) *wormhole_2wave_armed_out = true;
+                return true;
+            }
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> wh2_ar_guard(
+                &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+            if (!comm_.wormhole_2wave_finish_allreduce_f32(d_moe_out, M, stream_)) {
+                if (err_out) *err_out = use_mesh3_2wave ? "TP3 two-wave MoE AllReduce failed" : "TP4 Pass 17D 2-Wave Wormhole MoE LPT AllReduce failed";
+                return false;
+            }
+            return true;
+        }
+        if (lpt_dmr_1w_armed) {
+            if (skip_allreduce) {
+                if (direct_mr_armed_out) *direct_mr_armed_out = true;
+                if (direct_mr_use_rsag_out) *direct_mr_use_rsag_out = lpt_dmr_1w_use_rsag;
+                return true;
+            }
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> dmr_moe_ar_guard(
+                &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+            if (!comm_.direct_mr_finish_allreduce_f32(
+                    d_moe_out, static_cast<size_t>(M) * H, lpt_dmr_1w_use_rsag, comm::RingArSite::Moe, stream_)) {
+                if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave MoE LPT AllReduce failed";
+                return false;
+            }
+            return true;
+        }
+        if (use_wormhole_w2) {
+            if (skip_allreduce) {
+                if (wormhole_armed_out) *wormhole_armed_out = true;
+                if (wormhole_high_m_out) *wormhole_high_m_out = wh_w2_high_m;
+                return true;
+            }
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+                &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+            if (!comm_.wormhole_finish_allreduce_f32(d_moe_out, M, wh_w2_high_m, stream_)) {
+                if (err_out) *err_out = "TP4 Wormhole MoE W2 AllReduce failed";
+                return false;
+            }
+            return true;
+        }
+        if (skip_allreduce) return true;
+        ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+            &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+    }
+    // Every kernel below writes one d_moe_pair_out_ row per (token, expert) pair.
+    if (static_cast<size_t>(M) * kTopK > moe_pair_out_rows_) {
+        if (err_out) {
+            *err_out = "run_moe_sublayer: M=" + std::to_string(M) + " needs more than the " +
+                       std::to_string(moe_pair_out_rows_) + " allocated pair rows";
+        }
+        return false;
+    }
+    if (use_a4_w1w3_dec) {
+        // Pass 7A-v3 M=17..96: Dynamic Work-Stealing Hoisted-Scale `dev_ld_u4_pol` Decode W1+W3 + W2!
+        // M_SUB=1 (4 CTAs/SM) for M<=64 (avg m_cnt<=5.3 -> peak 240+ GB/s!), M_SUB=2 (3 CTAs/SM) for M>64!
+        const int w1w3_ntiles = (I_rank + 31) / 32;
+        if (M <= 64) {
+            const int w1w3_grid = std::min(max_active * w1w3_ntiles, sm_count_ * 4);
+            rt_moe_tc_decode_w1w3_kernel<1><<<w1w3_grid, 128, 0, stream_>>>(
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, num_active, d_moe_work_ctr_ + 0);
+        } else {
+            const int w1w3_grid = std::min(max_active * w1w3_ntiles, sm_count_ * 3);
+            rt_moe_tc_decode_w1w3_kernel<2><<<w1w3_grid, 128, 0, stream_>>>(
+                d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, num_active, d_moe_work_ctr_ + 0);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        const int w2_ntiles = (H + 127) / 128;
+        if (M <= 64) {
+            const int w2_grid = std::min(max_active * w2_ntiles, sm_count_ * 4);
+            rt_moe_tc_decode_w2_fast576_kernel<1><<<w2_grid, 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, H, d_moe_work_ctr_ + 1);
+        } else {
+            const int w2_grid = std::min(max_active * w2_ntiles, sm_count_ * 3);
+            rt_moe_tc_decode_w2_fast576_kernel<2><<<w2_grid, 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, H, d_moe_work_ctr_ + 1);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    } else if (M >= 1 && M <= 96 && tc_dec) {
+        // Pass 6C/7A-v3 M=1..16 (and generic I_rank M=17..96): Dynamic Work-Stealing Hoisted-Scale `dev_ld_u4_pol` MoE!
+        const int w1w3_ntiles = (I_rank + 31) / 32;
+        const int w1w3_grid = std::min(max_active * w1w3_ntiles, sm_count_ * 4);
+        rt_moe_tc_decode_w1w3_kernel<1><<<w1w3_grid, 128, 0, stream_>>>(
+            d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+            lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+            d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, num_active, d_moe_work_ctr_ + 0);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        if (I_rank == 576 && ((H & 31) == 0)) {
+            const int w2_ntiles = (H + 127) / 128;
+            const int w2_grid = std::min(max_active * w2_ntiles, sm_count_ * 4);
+            rt_moe_tc_decode_w2_fast576_kernel<1><<<w2_grid, 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, num_active,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, H, d_moe_work_ctr_ + 1);
+        } else if (I_rank <= 576) {
+            rt_moe_tc_decode_w2_kernel<1><<<dim3((H + 63) / 64, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        } else {
+            rt_moe_exact1214_w2_kernel<1, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    } else if (M <= 32) {
+        // Fallback (DS41_TC_DECODE_GEMV=0): CUDA-core uint4 MXFP4 GEMV
+        rt_moe_exact1214_w1w3_gemv_kernel<<<dim3((I_rank + 31) / 32, max_active), 128, 0, stream_>>>(
+            d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+            lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+            d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        rt_moe_exact1214_w2_gemv_kernel<<<dim3((H + 63) / 64, max_active), 128, 0, stream_>>>(
+            d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+            d_moe_pair_out_, I_rank, H);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    } else if (M <= 96) {
+        rt_moe_exact1214_w1w3_gemv_kernel<<<dim3((I_rank + 31) / 32, max_active), 128, 0, stream_>>>(
+            d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+            lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+            d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        if (I_rank <= 576) {
+            rt_moe_exact1214_w2_resident_kernel<1, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        } else {
+            rt_moe_exact1214_w2_kernel<1, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    } else if (M <= 512) {
+        rt_moe_exact1214_w1w3_swiglu_quant_kernel<2, 8><<<dim3((I_rank + 63) / 64, max_active), 256, 0, stream_>>>(
+            d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+            lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+            d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        if (I_rank <= 576) {
+            rt_moe_exact1214_w2_resident_kernel<2, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        } else {
+            rt_moe_exact1214_w2_kernel<2, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    } else {
+        rt_moe_exact1214_w1w3_swiglu_quant_kernel<4, 8><<<dim3((I_rank + 63) / 64, max_active), 256, 0, stream_>>>(
+            d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+            lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+            lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+            d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (op_prof_) prof_end(op_prof_->moe_routed_w1w3_ms);
+        prof_start();
+        if (I_rank <= 576) {
+            rt_moe_exact1214_w2_resident_kernel<4, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        } else {
+            rt_moe_exact1214_w2_kernel<4, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
+                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
+                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                d_moe_pair_out_, I_rank, H);
+        }
+        if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
+    }
+
+    // 5. Shared Expert: wait on s_aux_ if overlapped (WIDE_SH=1), else run serially on stream_!
+    prof_start();
+    if (!finish_shared()) return false;
+    if (op_prof_) prof_end(op_prof_->moe_shared_ms);
+
+    // 6. Lock-free canonical ascending-expert-ID gather-reduce + shared expert add (float4!)
+    prof_start();
+    rt_moe_canonical_combine_kernel<<<dim3((H / 4 + 255) / 256, M), 256, 0, stream_>>>(
+        d_moe_pair_out_, d_tok_to_pairs_, run_shared ? d_shared_out_ : nullptr, d_moe_out, M, H);
+    if (op_prof_) prof_end(op_prof_->moe_combine_ms);
+
+    if (!check_cuda(cudaGetLastError(), "run_moe_sublayer", err_out)) return false;
+    if (sp_active) {
+        return finish_sp_moe_rs();
+    }
+    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
+    arm_next_layer_wait_l2pf();
+    if (skip_allreduce) return true;
+    ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+        &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+}
+
