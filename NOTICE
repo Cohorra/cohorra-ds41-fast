@@ -1,0 +1,56 @@
+cohorra-ds41-fast
+Copyright (c) 2026 Cohorra
+Copyright (c) 2026 ds41-fast contributors
+
+This MIT-licensed fork of knapcio/ds41-fast (v0.18.0 plus selective post-v0.18.0
+TP4 safety, display carve-out, and ops cherry-picks from PR #64 and v0.19.0)
+incorporates specific components adapted under the Apache License, Version 2.0.
+Pursuant to Section 4(d) of the Apache License, Version 2.0, the following
+upstream attribution notices are preserved verbatim alongside the full license
+texts in THIRD_PARTY_LICENSES/ and detailed file-level attributions in
+CREDITS.md:
+
+--------------------------------------------------------------------------------
+1. NVIDIA Flare (Apache License, Version 2.0)
+   License text: THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt
+   Adapted file: include/ds41_engram_hot_cache.hpp (`TinyLfuSketch`, adapted
+   from Flare's Rust 4-hash Count-Min Sketch `helios/src/engram/cache.rs` for
+   C++17 per-shard mutex synchronization, `ds41::engram::hash_engram_key()`,
+   and hard Tier-2 memory-budget accounting).
+
+   Upstream NOTICE:
+     Flare
+     Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     Copyright 2026 Flare community contributors
+
+--------------------------------------------------------------------------------
+2. ALDRISE — Aldrise/aldrise-dsv41-spark-quant (Apache License, Version 2.0)
+   License text: THIRD_PARTY_LICENSES/Apache-2.0-Aldrise.txt
+   Adapted files:
+     - include/ds41_dspark_vocab_prune.hpp
+     - include/ds41_dspark_vocab_prune.cuh
+       (Per-block-32 BF16-scaled MXFP4 draft head quantization and zero-spill
+       sm_121a wide<3,4> kernels adapted for cyclic-sharded TP1–TP4 draft-only
+       execution with zero-RDMA dynamic OOV ring.)
+     - src/runtime/18_dspark_kernels.cuh
+       (`k_dspark_sparse_attn_tc` FlashMLA Tensor-Core DSpark bidirectional
+       attention adapted for circular `win_start`, `unpack_dspark_window`,
+       `q_blk`, and external RoPE, gated `M_cur <= 16`.)
+
+   Upstream NOTICE:
+     Copyright 2026 Aldridge Research in Intelligent Systems Engineering (ALDRISE)
+
+--------------------------------------------------------------------------------
+3. Upstream knapcio/ds41-fast post-v0.18.0 Apache-2.0 Technique Attributions
+   The following files are cherry-picked from upstream knapcio/ds41-fast
+   (v0.19.0) with their verbatim upstream attribution headers preserved:
+     - include/ds41_gb10_display_carveout.hpp, src/gb10_display_carveout.cpp
+       (Technique originated by Christopher Owen, `spark-ds41f`
+       `display_carveout.py`, Apache-2.0; Cohorra adds Linux aarch64 default
+       gating and `cudaDevAttrIntegrated == 1` discrete-GPU safety guard.)
+     - scripts/fleet-doctor.py, scripts/test_fleet_doctor.py
+       (MiaAI-Lab `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` & Christopher Owen
+       `spark-ds41f`, Apache-2.0.)
+     - scripts/memguard.sh
+       (MiaAI-Lab `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` & `@krunkosaurus`
+       locale-safe `LC_ALL=C` arithmetic & timing, Apache-2.0.)

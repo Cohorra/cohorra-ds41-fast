@@ -1,5 +1,7 @@
 # Four Sparks with a switch (TP=4)
 
+> **Upstream Baseline Note:** Benchmark tables below preserve upstream `knapcio/ds41-fast` (`v0.15.0`) baseline measurements on switched 4× DGX Spark. For `Cohorra/cohorra-ds41-fast v1.0.0` lossless TP=4 flags and SparkModelBench Protocol 5 disclosures, see [`README.md`](../README.md) and [`submission/entry.template.json`](../submission/entry.template.json).
+
 **The default setup, and the one we measure.** Each Spark holds a quarter of the model and reaches the other three through a 200G RoCE switch.
 
 This page has only what is specific to this topology: hardware, network settings and results. The steps that all topologies share are in [Running ds41-fast](running.md).

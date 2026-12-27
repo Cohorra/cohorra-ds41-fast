@@ -1,5 +1,7 @@
 # Benchmarks & Calibration
 
+> **Upstream Baseline Note:** Historical tables below preserve upstream `knapcio/ds41-fast` (`v0.8.0`–`v0.18.0`) baseline measurements. For `Cohorra/cohorra-ds41-fast v1.0.0` lossless TP=4 disclosures and SparkModelBench Protocol 5 receipts, see [`README.md`](../README.md) and [`submission/entry.template.json`](../submission/entry.template.json).
+
 We strictly separate **live hardware measurements** (executed on real Blackwell GB10 silicon) from **calibrated offline simulator projections**.
 
 ---

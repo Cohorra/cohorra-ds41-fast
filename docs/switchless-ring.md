@@ -1,5 +1,7 @@
 # Four Sparks in a Cable Ring (TP=4, `dgx-spark-networking`)
 
+> **Upstream Baseline Note:** Benchmark tables below preserve upstream `knapcio/ds41-fast` (`v0.18.0`) baseline measurements on 4× DGX Spark. For `Cohorra/cohorra-ds41-fast v1.0.0` lossless TP=4 flags, pinned `Cohorra/dgx-spark-networking` Mesh ABI v3 build, and SparkModelBench Protocol 5 disclosures, see [`README.md`](../README.md) and [`submission/entry.template.json`](../submission/entry.template.json).
+
 *This page has only what is specific to this ring. The steps that all topologies share are in [Running ds41-fast](running.md). With a switch, see [tp4.md](tp4.md); with three Sparks, [tp3.md](tp3.md).*
 
 **Status: qualified on a physical four-Spark switchless ring (`v0.18.0`: SparkIndex 2.3 = 95.5, #1 Unchanged / #2 Overall; opt-in `SPARKNET_DIR` build since v0.7.4).** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
@@ -14,20 +16,22 @@ The backend is [christopherowen/dgx-spark-networking](https://github.com/christo
 
 ## Build
 
-**Use `dgx-spark-networking` `v0.8.0`.** Pass its path explicitly, the Makefile never searches for a checkout:
+**Use Cohorra's Apache-2.0 fork [`Cohorra/dgx-spark-networking`](https://github.com/Cohorra/dgx-spark-networking)** pinned at `51733ba9937a8204cb9d40b5c7a2dd6489f6795f` (Mesh ABI v3: lockless ConnectX-7 Thread Domains / `CQ_EX`, hop-1 SQ drain, Peterson `mesh_wake`, `IDLE_SLEEP_US=0`, opt-in `DS41_RING_RO=0`, and ARM64 `dmb osh`/`dmb oshld` barriers — built directly on Christopher Owen's [`christopherowen/dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking)). Pass its path explicitly; the Makefile never searches for a checkout:
 
 ```bash
-git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networking.git /path/to/dgx-spark-networking
-make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
+git clone https://github.com/Cohorra/dgx-spark-networking.git ../dgx-spark-networking
+git -C ../dgx-spark-networking checkout 51733ba9937a8204cb9d40b5c7a2dd6489f6795f
+make -B -j4 lib-cuda RING_SLOTS=5 SPARKNET_DIR="$PWD/../dgx-spark-networking"
 ```
 
-**With the optional CUDA 13.5.79 build** (the build behind our published numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
+**With the optional CUDA 13.5.79 build** (the build behind our published numbers): pass `RING_SLOTS=5 SPARKNET_DIR="$PWD/../dgx-spark-networking"` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) (or follow [`README.md`](../README.md#build-instructions-cuda-13579--sm_121a)) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
 
 | `sparknet` | Use it? |
 | :--- | :--- |
 | Before `v0.7.0` | No, the build stops with an error |
-| `v0.7.0` to `v0.8.0` | Yes. The relay code is the same in all of them, and it is the code the ring reports in [#18](https://github.com/knapcio/ds41-fast/issues/18) were measured with |
-| `v0.9.0` and later | Still recommend `v0.8.0`. In `v0.9.0+`, the relay thread sleeps when idle and data from a neighbor does not wake it when `host_wake` is on. `ds41-fast` forces `host_wake=0` on `ring4` for every `sparknet` version `>= v0.9.0` (before `roce_mesh_create()`, and re-asserted after `roce_mesh_start()` and `roce_start()`) to prevent stalls. The cost is small: the relay polls every ≤3&nbsp;ms when idle, so the first relayed write after an idle period can wait up to 3&nbsp;ms |
+| `Cohorra/dgx-spark-networking @ 51733ba9937a` (Mesh ABI v3) | **Recommended for `cohorra-ds41-fast v1.0.0`.** Adds lockless Thread Domains / `CQ_EX`, hop-1 SQ drain, Peterson `mesh_wake` (`IDLE_SLEEP_US=0`), and ARM64 outer-shareable barriers while preserving `DS41_RING_RO=0` strict PCIe ordering |
+| Upstream `v0.7.0` to `v0.8.0` | Supported upstream baseline (the relay code behind upstream `knapcio` [#18](https://github.com/knapcio/ds41-fast/issues/18)) |
+| Upstream `v0.9.0` and later | Supported with `host_wake=0` guard (`ds41-fast` forces `host_wake=0` on `ring4` for upstream `>= v0.9.0` before `roce_mesh_create()` and re-asserts it after `roce_mesh_start()` and `roce_start()` so the relay thread cannot oversleep) |
 
 Build all four nodes against the same `sparknet` release. The nodes compare release, ABI and connection record sizes first, and startup stops with `sparknet cross-rank wire config mismatch` if they differ. A node that does not answer during this exchange stops startup after 60&nbsp;s.
 

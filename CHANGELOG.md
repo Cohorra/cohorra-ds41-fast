@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.0 — 2026-12-27
+
+Initial public `Cohorra/cohorra-ds41-fast` strictly lossless (`0-ULP`, `TVD = 0.0`, `BINV = 1`, `Unchanged = True`) TP=4 release for 4× NVIDIA DGX Spark (GB10, `sm_121a`), forked from `knapcio/ds41-fast v0.18.0` (`45a2f1b4c082b6e1d262fb5b69d78c45d9068dd8`) with selective post-`v0.18.0` TP4 safety, display carve-out, and ops cherry-picks (`v0.18.1` PR #64 and `v0.19.0` `471610fe`, preserving all verbatim upstream headers).
+
+### Highlights & Changes (Cohorra v1.0.0)
+
+- **Transport & TP4 Ring (`0-ULP` bit-exact):** opt-in `DS41_AR_FENCE1=1` single last-CTA `__threadfence_system()` Wormhole AllReduce & mHC TX (PTX ISA Ch. 8 Base Causality), `RING_SLOTS=5` Direct-MR RoCE ring, `DS41_RING_RT_PRIO` proxy priority override, and 2 MiB THP alignment on large RDMA host buffers (paired with `Cohorra/dgx-spark-networking @ 51733ba9937a8204cb9d40b5c7a2dd6489f6795f`, Mesh ABI v3).
+- **Prefill, Engram & KV Pool (`0-ULP` bit-exact):** opt-in `DS41_A4_8K_OPT=1` early microbatch-A Engram release & `BINV=1` cuBLASLt padding, opt-in `DS41_ENGRAM_TINYLFU=1` Count-Min TinyLFU admission filter (adapted from NVIDIA Flare, Apache-2.0), full-key Engram commit deduplication, and `21_kv_pool.cuh` `next_even_row_` active-fork allocator guard.
+- **Strictly Draft-Only Accelerators (`TVD = 0.0`, `BINV = 1`):** opt-in `DS41_DSPARK_VOCAB_PRUNE=1` cyclic-sharded BF16-scale MXFP4 draft head with zero-RDMA OOV ring, `DS41_DSPARK_TC_ATTN=1` FlashMLA Tensor-Core DSpark bidirectional attention (`M_cur <= 16`, ALDRISE Apache-2.0), `DS41_C1_WIDE_DRAFT_15=1` wide PLD/SAM (`B == 1`, `K_total <= 15`), and `DS41_C1_TEMPLATE_DRAFT=1` zero-VRAM per-request template/numeric-delta suffix drafter.
+- **Frontend & Opt-In Output Budget Guard:** opt-in rank-0 `DS41_THINKING_RESERVE_TOKENS` (`MIN_MAX_TOKENS=8192`, `MAX_PCT=25`, default `0` = off; `Unchanged = True`), exact full-vocab BF16 `top_logprobs` (`1..20`, greedy `max_tokens <= 64`, fail-closed validation, exact raw token bytes, DSML-parsed output, `stream_options.include_usage` compliance), and `262K` `max_tokens`.
+- **Operations & Safety:** GB10 display carve-out discrete-GPU safety guard (Linux `aarch64` default + `cudaDevAttrIntegrated == 1` check), zero-spawn NVML thermal/clock governor (`scripts/spark-clock-control.py` `v11.2`), and generic 4-node launcher (`scripts/launch_tp4_lossless.sh`).
+
 ## v0.18.0 — 2026-12-23
 
 Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.

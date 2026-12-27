@@ -59,8 +59,8 @@ Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-co
 Clone the repository on **rank 0**, then run the build and deployment blocks in order in one Bash session at the repository root:
 
 ```bash
-git clone https://github.com/knapcio/ds41-fast.git
-cd ds41-fast
+git clone https://github.com/Cohorra/cohorra-ds41-fast.git
+cd cohorra-ds41-fast
 ```
 
 Then name your Sparks in rank order. The number of hosts, `WORLD`, decides how the model is packed. The later blocks use both variables:
@@ -135,7 +135,7 @@ mkdir -p "$ROOT/debs" "$ROOT/root"
   for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$ROOT/root"; done
 )
 
-CUDA135="$ROOT/root/usr/local/cuda-13.5"
+CUDA135="${CUDA135:-$ROOT/root/usr/local/cuda-13.5}" # or /opt/cuda-13.5 if installed there
 make cuda-toolchain-check CUDA_HOME="$CUDA135" EXPECTED_NVCC="V13.5.79"
 make -B -j1 lib-cuda \
   BUILD=build-135 \
