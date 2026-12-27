@@ -530,6 +530,20 @@ ds41_status_t ds41_engine_set_request_grammar(
     const ds41_grammar_hooks_t* hooks
 );
 
+// Optional symbol (resolve with dlsym): opt-in rank-0 thinking reserve for a freshly admitted
+// request. Must be called after `ds41_engine_submit*` and before the request steps.
+//   - `reserve_tokens <= 0` clears/no-ops any previously armed thinking reserve.
+//   - When `reserve_tokens > 0`, forces one `think_end_token_id` at
+//     `generated >= max_tokens - reserve_tokens` if `think_end_token_id` has not yet been emitted,
+//     then releases all masking immediately. Zero overhead on every step prior to trigger and
+//     whenever off (`reserve_tokens <= 0`).
+ds41_status_t ds41_engine_set_thinking_reserve(
+    ds41_engine_t* engine,
+    uint64_t       request_id,
+    int32_t        think_end_token_id,
+    int32_t        reserve_tokens
+);
+
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
 static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");

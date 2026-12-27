@@ -2078,6 +2078,114 @@ fn synthesize_prefix_info(prompt_len: usize, cached: u32) -> ffi::Ds41PrefixInfo
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingReserveConfig {
+    pub reserve_tokens: i32, // DS41_THINKING_RESERVE_TOKENS (default 0 = off)
+    pub min_max_tokens: i32, // DS41_THINKING_RESERVE_MIN_MAX_TOKENS (default 8192)
+    pub max_pct: i32,        // DS41_THINKING_RESERVE_MAX_PCT (default 25, clamped 1..=75)
+}
+
+impl Default for ThinkingReserveConfig {
+    fn default() -> Self {
+        Self {
+            reserve_tokens: 0,
+            min_max_tokens: 8192,
+            max_pct: 25,
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_THINKING_RESERVE_OVERRIDE: std::cell::Cell<Option<ThinkingReserveConfig>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestThinkingReserveGuard(Option<ThinkingReserveConfig>);
+
+#[cfg(test)]
+impl TestThinkingReserveGuard {
+    fn set(cfg: ThinkingReserveConfig) -> Self {
+        let prev = TEST_THINKING_RESERVE_OVERRIDE.with(|c| c.replace(Some(cfg)));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestThinkingReserveGuard {
+    fn drop(&mut self) {
+        TEST_THINKING_RESERVE_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+impl ThinkingReserveConfig {
+    pub fn from_env() -> Self {
+        #[cfg(test)]
+        if let Some(cfg) = TEST_THINKING_RESERVE_OVERRIDE.with(|c| c.get()) {
+            return cfg;
+        }
+        let parse_i32 = |key: &str, default: i32| -> i32 {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(default)
+        };
+        Self {
+            reserve_tokens: parse_i32("DS41_THINKING_RESERVE_TOKENS", 0).max(0),
+            min_max_tokens: parse_i32("DS41_THINKING_RESERVE_MIN_MAX_TOKENS", 8192).max(0),
+            max_pct: parse_i32("DS41_THINKING_RESERVE_MAX_PCT", 25).clamp(1, 75),
+        }
+    }
+}
+
+pub fn effective_thinking_reserve(
+    cfg: ThinkingReserveConfig,
+    thinking_opens: bool,
+    ignore_eos: bool,
+    max_tokens: i32,
+) -> Option<i32> {
+    if cfg.reserve_tokens <= 0
+        || !thinking_opens
+        || ignore_eos
+        || max_tokens < cfg.min_max_tokens
+        || max_tokens <= 1
+    {
+        return None;
+    }
+    let cap = ((i64::from(max_tokens) * i64::from(cfg.max_pct.clamp(1, 75))) / 100) as i32;
+    let eff = cfg.reserve_tokens.min(cap).min(max_tokens - 1);
+    (eff > 0).then_some(eff)
+}
+
+fn resolve_thinking_reserve_id(
+    cfg: ThinkingReserveConfig,
+    think_end_id: Option<i32>,
+    thinking_opens: bool,
+    ignore_eos: bool,
+    max_tokens: i32,
+) -> Option<(i32, i32)> {
+    let eff = effective_thinking_reserve(cfg, thinking_opens, ignore_eos, max_tokens)?;
+    let id = think_end_id.filter(|&id| id >= 0)?;
+    Some((id, eff))
+}
+
+pub fn resolve_thinking_reserve(
+    cfg: ThinkingReserveConfig,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    thinking_opens: bool,
+    ignore_eos: bool,
+    max_tokens: i32,
+) -> Option<(i32, i32)> {
+    resolve_thinking_reserve_id(
+        cfg,
+        tokenizer.special_token_id(encoding1214::THINK_END),
+        thinking_opens,
+        ignore_eos,
+        max_tokens,
+    )
+}
+
 fn engine_submit_with_grammar(
     engine: &ffi::LoadedEngine,
     params: &ffi::Ds41ReqParams,
@@ -2085,10 +2193,26 @@ fn engine_submit_with_grammar(
     images: &mut [vision::PreparedImage],
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
+    thinking_reserve: Option<(i32, i32)>,
 ) -> (i32, Option<u32>, Option<i32>) {
     let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
+    }
+    if let Some((think_end_id, reserve_tokens)) = thinking_reserve {
+        if engine.supports_thinking_reserve() {
+            let tr_rc = engine.set_thinking_reserve(params.request_id, think_end_id, reserve_tokens);
+            if tr_rc != ffi::DS41_OK {
+                eprintln!("ds41-serve: ds41_engine_set_thinking_reserve failed: rc={tr_rc}");
+                let cancel_rc = engine.cancel(params.request_id);
+                let out_rc = if cancel_rc == ffi::DS41_ERR_INTERNAL {
+                    ffi::DS41_ERR_INTERNAL
+                } else {
+                    tr_rc
+                };
+                return (out_rc, None, Some(cancel_rc));
+            }
+        }
     }
     if let Some(mask) = grammar {
         let hooks = json_schema::SchemaSession::new(Arc::clone(mask)).into_c_hooks();
@@ -2112,6 +2236,7 @@ struct SubmitJob {
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
     grammar: Option<Arc<json_schema::SchemaMask>>,
+    thinking_reserve: Option<(i32, i32)>,
     cancelled: Arc<AtomicBool>,
     reply_rc: SyncSender<SubmitReply>,
     tok_tx: SyncSender<StepResult>,
@@ -2645,7 +2770,7 @@ impl EngineDriver {
         let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
         let cache = vision_cache::global();
         vision::submit_resolving_with(cache, prompt_ids, images, None, &|| false, encode, |prompt_ids, images| {
-            let (rx, reserve, reply) = self.submit_once(params, prompt_ids, images, opts, grammar.clone());
+            let (rx, reserve, reply) = self.submit_once(params, prompt_ids, images, opts, grammar.clone(), None);
             let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
             (reply.rc, (rx, reply.prefix, pacer), reply.prompt_ids, reply.images)
         })
@@ -2709,6 +2834,7 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        thinking_reserve: Option<(i32, i32)>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), GenerationError> {
@@ -2741,6 +2867,7 @@ impl EngineDriver {
                     images,
                     opts,
                     grammar.clone(),
+                    thinking_reserve,
                     Some((deadline, disconnected)),
                 ) {
                     Ok((rx, reserve, reply)) => {
@@ -2773,11 +2900,13 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        thinking_reserve: Option<(i32, i32)>,
     ) -> (Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply) {
-        self.submit_once_wait(params, prompt_ids, images, opts, grammar, None)
+        self.submit_once_wait(params, prompt_ids, images, opts, grammar, thinking_reserve, None)
             .expect("unbounded submit_once cannot time out")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_once_wait(
         &self,
         params: &ffi::Ds41ReqParams,
@@ -2785,6 +2914,7 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        thinking_reserve: Option<(i32, i32)>,
         wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
     ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
         let lost = || SubmitReply { rc: -6, prefix: None, prompt_ids: Vec::new(), images: Vec::new() };
@@ -2798,6 +2928,7 @@ impl EngineDriver {
             images,
             opts,
             grammar,
+            thinking_reserve,
             cancelled: Arc::clone(&cancelled),
             reply_rc: reply_tx,
             tok_tx,
@@ -3452,6 +3583,7 @@ fn driver_loop(
                 &mut job.images,
                 &job.opts,
                 job.grammar.as_ref(),
+                job.thinking_reserve,
             );
             let mut prefix = None;
             let mut fatal_rc: Option<i32> = (rc == ffi::DS41_ERR_INTERNAL).then_some(rc);
@@ -4074,6 +4206,7 @@ trait EngineBackend {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        _thinking_reserve: Option<(i32, i32)>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -4186,6 +4319,7 @@ impl EngineBackend for EngineDriver {
             prompt_ids,
             Vec::new(),
             opts,
+            None,
             None,
             timeout,
             disconnected,
@@ -4307,6 +4441,7 @@ impl EngineBackend for EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        thinking_reserve: Option<(i32, i32)>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -4318,6 +4453,7 @@ impl EngineBackend for EngineDriver {
             images,
             opts,
             grammar,
+            thinking_reserve,
             timeout,
             disconnected,
         ) {
@@ -4494,6 +4630,7 @@ impl EngineBackend for ffi::LoadedEngine {
                 &mut images,
                 &default_opts,
                 grammar.as_ref(),
+                None,
             );
             (rc, ex_cached, prompt_ids, images)
         })?;
@@ -4514,6 +4651,7 @@ impl EngineBackend for ffi::LoadedEngine {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
+        thinking_reserve: Option<(i32, i32)>,
         _timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -4529,6 +4667,7 @@ impl EngineBackend for ffi::LoadedEngine {
                 &mut images,
                 &opts,
                 grammar.as_ref(),
+                thinking_reserve,
             );
             (rc, ex_cached, prompt_ids, images)
         })
@@ -5652,6 +5791,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
     grammar: Option<Arc<json_schema::SchemaMask>>,
+    think_end_id: Option<i32>,
     timeout: Duration,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<StepRecv<'a>, Option<String>> {
@@ -5678,8 +5818,24 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
+    let thinking_reserve = resolve_thinking_reserve_id(
+        ThinkingReserveConfig::from_env(),
+        think_end_id,
+        params.thinking_mode != 0,
+        opts.ignore_eos != 0,
+        params.max_tokens,
+    );
     backend
-        .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
+        .submit_request_full_cancellable(
+            params,
+            prompt_ids,
+            images,
+            opts,
+            grammar,
+            thinking_reserve,
+            timeout,
+            disconnected,
+        )
         .map_err(|err| match err {
             GenerationError::Disconnected => None,
             GenerationError::EngineError(rc) => Some(submit_error_openai(rc, params, prompt_len)),
@@ -5710,6 +5866,7 @@ fn submit_chat<'a, B: EngineBackend>(
         prompt_ids,
         images,
         opts,
+        None,
         None,
         generation_timeout(false),
         &|| false,
@@ -6011,6 +6168,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         images,
         opts,
         grammar,
+        tokenizer.special_token_id(encoding1214::THINK_END),
         generation_timeout(stream),
         disconnected,
     ) {
@@ -6200,6 +6358,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Err(err) => return anthropic_invalid_error(&err),
     };
     let thinking_on = encoded.opens_thinking();
+    params.thinking_mode = u8::from(thinking_on);
     drop(msgs);
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
@@ -6228,6 +6387,13 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
+    let thinking_reserve = resolve_thinking_reserve(
+        ThinkingReserveConfig::from_env(),
+        tokenizer,
+        params.thinking_mode != 0,
+        submit_opts.ignore_eos != 0,
+        params.max_tokens,
+    );
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -6235,6 +6401,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
             images,
             submit_opts,
             None,
+            thinking_reserve,
             generation_timeout(stream),
             disconnected,
         );
@@ -6668,6 +6835,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         images,
         opts,
         grammar,
+        tokenizer.special_token_id(encoding1214::THINK_END),
         generation_timeout(true),
         disconnected,
     ) {
@@ -6999,6 +7167,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
     let thinking_on = encoded.opens_thinking();
+    params.thinking_mode = u8::from(thinking_on);
     drop(msgs);
     let tokenize_start = trace_start.map(|_| Instant::now());
     let prompt_ids = if images.is_empty() {
@@ -7037,6 +7206,13 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
+    let thinking_reserve = resolve_thinking_reserve(
+        ThinkingReserveConfig::from_env(),
+        tokenizer,
+        params.thinking_mode != 0,
+        submit_opts.ignore_eos != 0,
+        params.max_tokens,
+    );
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -7044,6 +7220,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             images,
             submit_opts,
             None,
+            thinking_reserve,
             generation_timeout(true),
             disconnected,
         );
@@ -9280,6 +9457,23 @@ fn main() {
         if info.vision_active != 0 { "on" } else { "off" },
         info.cache_namespace_id
     );
+    let tr_cfg = ThinkingReserveConfig::from_env();
+    if tr_cfg.reserve_tokens > 0 {
+        let think_end_id = tokenizer
+            .special_token_id(encoding1214::THINK_END)
+            .unwrap_or(-1);
+        if engine.supports_thinking_reserve() {
+            eprintln!(
+                "[ds41-serve] thinking_reserve: tokens={} min_max_tokens={} max_pct={} think_end_id={}",
+                tr_cfg.reserve_tokens, tr_cfg.min_max_tokens, tr_cfg.max_pct, think_end_id
+            );
+        } else {
+            eprintln!(
+                "[ds41-serve] thinking_reserve: tokens={} min_max_tokens={} max_pct={} think_end_id={} (INACTIVE: engine library lacks ds41_engine_set_thinking_reserve)",
+                tr_cfg.reserve_tokens, tr_cfg.min_max_tokens, tr_cfg.max_pct, think_end_id
+            );
+        }
+    }
 
     if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
         eprintln!("ds41-serve: {err}");
@@ -12330,7 +12524,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         prompt.extend([20, 30]);
         let opts = ffi::Ds41SubmitOpts::default();
         let (rx, _, _) = driver.submit_vl_with_prefix_opts_wait(
-            &short_req(id, 3), prompt, vec![img], opts, None, timeout, disconnected,
+            &short_req(id, 3), prompt, vec![img], opts, None, None, timeout, disconnected,
         )?;
         read_all(&rx)
     }
@@ -14671,6 +14865,7 @@ sys.stdout.buffer.write(out.tobytes())
                 images: Vec::new(),
                 opts: ffi::Ds41SubmitOpts::default(),
                 grammar: None,
+                thinking_reserve: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 reply_rc: reply_tx,
                 tok_tx,
@@ -17274,6 +17469,404 @@ sys.stdout.buffer.write(out.tobytes())
             assert!(resp_yes.starts_with("HTTP/1.1 200 OK"), "{resp_yes}");
             assert!(resp_yes.contains(r#""usage":"#), "stream with include_usage=true must emit usage chunk: {resp_yes}");
             assert!(resp_yes.contains("data: [DONE]"), "{resp_yes}");
+        }
+    }
+
+    #[test]
+    fn thinking_reserve_config_and_effective_math() {
+        // Default OFF (reserve_tokens = 0)
+        let def = ThinkingReserveConfig::default();
+        assert_eq!(def.reserve_tokens, 0);
+        assert_eq!(def.min_max_tokens, 8192);
+        assert_eq!(def.max_pct, 25);
+        assert_eq!(effective_thinking_reserve(def, true, false, 16384), None);
+
+        // Standard config: reserve=4096, min_max_tokens=8192, max_pct=25
+        let cfg = ThinkingReserveConfig {
+            reserve_tokens: 4096,
+            min_max_tokens: 8192,
+            max_pct: 25,
+        };
+        // Non-thinking or ignore_eos -> None
+        assert_eq!(effective_thinking_reserve(cfg, false, false, 16384), None);
+        assert_eq!(effective_thinking_reserve(cfg, true, true, 16384), None);
+        // Short max_tokens < min_max_tokens -> None
+        for short_max in [0, 1, 400, 2048, 4096, 8191] {
+            assert_eq!(
+                effective_thinking_reserve(cfg, true, false, short_max),
+                None,
+                "max_tokens={short_max} must stay disabled"
+            );
+        }
+        // max_tokens = 8192 -> eff_reserve = min(4096, 8192*25/100=2048) = 2048 -> budget 6144
+        assert_eq!(effective_thinking_reserve(cfg, true, false, 8192), Some(2048));
+        assert_eq!(8192 - 2048, 6144);
+        // max_tokens = 16384 -> eff_reserve = min(4096, 16384*25/100=4096) = 4096 -> budget 12288
+        assert_eq!(effective_thinking_reserve(cfg, true, false, 16384), Some(4096));
+        assert_eq!(16384 - 4096, 12288);
+
+        // Aggressive config: reserve=6144, min_max_tokens=12288, max_pct=50
+        let cfg_hi = ThinkingReserveConfig {
+            reserve_tokens: 6144,
+            min_max_tokens: 12288,
+            max_pct: 50,
+        };
+        assert_eq!(effective_thinking_reserve(cfg_hi, true, false, 8192), None);
+        assert_eq!(effective_thinking_reserve(cfg_hi, true, false, 16384), Some(6144));
+        assert_eq!(16384 - 6144, 10240);
+
+        // Clamping checks: max_pct outside 1..=75 is clamped; eff < max_tokens; eff == 0 -> None
+        let cfg_clamp_hi = ThinkingReserveConfig {
+            reserve_tokens: 1000,
+            min_max_tokens: 2,
+            max_pct: 99,
+        };
+        assert_eq!(effective_thinking_reserve(cfg_clamp_hi, true, false, 100), Some(75));
+        assert_eq!(effective_thinking_reserve(cfg_clamp_hi, true, false, 1), None);
+        let cfg_clamp_lo = ThinkingReserveConfig {
+            reserve_tokens: 10,
+            min_max_tokens: 2,
+            max_pct: 0,
+        };
+        // max_pct clamped to 1: 100 * 1 / 100 = 1; 50 * 1 / 100 = 0 -> None
+        assert_eq!(effective_thinking_reserve(cfg_clamp_lo, true, false, 100), Some(1));
+        assert_eq!(effective_thinking_reserve(cfg_clamp_lo, true, false, 50), None);
+    }
+
+    #[test]
+    fn thinking_reserve_mock_engine_e2e() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        assert!(
+            eng.supports_thinking_reserve(),
+            "mock engine must export ds41_engine_set_thinking_reserve"
+        );
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+        let think_end_id = tok
+            .special_token_id(encoding1214::THINK_END)
+            .expect("fallback tokenizer must define THINK_END");
+
+        // (a) + (b): Exact trigger at `max_tokens - eff_reserve` and immediate release after `</think>`
+        {
+            let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+            let p = ffi::Ds41ReqParams {
+                request_id: req_id,
+                seed: 123,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 20,
+                reasoning_effort: 100,
+                thinking_mode: 1,
+            };
+            assert_eq!(eng.submit(&p, &[0, 5, 6]), ffi::DS41_OK);
+            assert_eq!(
+                eng.set_thinking_reserve(req_id, think_end_id, 5),
+                ffi::DS41_OK,
+                "set_thinking_reserve must succeed before step"
+            );
+            let mut out = [ffi::Ds41StepToken::default(); 8];
+            let mut emitted = Vec::new();
+            let mut done = false;
+            for _ in 0..32 {
+                let n = eng.step(&mut out).unwrap();
+                for t in &out[..n] {
+                    if t.request_id == req_id {
+                        emitted.push(t.token_id);
+                        if t.is_finished != 0 {
+                            done = true;
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            assert!(done, "request must finish");
+            assert_eq!(emitted.len(), 20);
+            assert!(
+                !emitted[..15].contains(&think_end_id),
+                "must not emit </think> before budget=15: {emitted:?}"
+            );
+            assert_eq!(
+                emitted[15], think_end_id,
+                "must force THINK_END at exact index max_tokens - reserve_tokens = 15"
+            );
+            assert!(
+                !emitted[16..].contains(&think_end_id),
+                "must release masking immediately after forced </think>: {emitted:?}"
+            );
+        }
+
+        // Full HTTP Chat, Anthropic /v1/messages, and OpenAI /v1/responses E2E through EngineDriver
+        let driver = EngineDriver::new(Arc::clone(&eng));
+        {
+            let _tr_guard = TestThinkingReserveGuard::set(ThinkingReserveConfig {
+                reserve_tokens: 5,
+                min_max_tokens: 16,
+                max_pct: 50,
+            });
+
+            // 1. OpenAI Chat Completions: max_tokens=20 >= 16, thinking=true -> closes </think> at 15, leaves visible answer!
+            let req_chat = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "thinking":true,
+                "temperature":0,
+                "max_tokens":20,
+                "messages":[{"role":"user","content":"solve this"}]
+            }"#;
+            let resp = handle_chat_completions(&driver, &tok, req_chat, &|| false);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let j = parse_json(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let msg = j.get("choices").unwrap().as_arr().unwrap()[0]
+                .get("message")
+                .unwrap();
+            let reasoning = msg
+                .get("reasoning_content")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            let content = msg.get("content").and_then(JsonVal::as_str).unwrap_or("");
+            assert!(!reasoning.is_empty(), "expected non-empty reasoning before </think>");
+            assert!(!content.is_empty(), "expected non-empty answer after forced </think>");
+            let usage = j.get("usage").unwrap();
+            assert_eq!(
+                usage.get("completion_tokens").and_then(JsonVal::as_f64),
+                Some(20.0)
+            );
+            assert_eq!(
+                usage
+                    .get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+                    .and_then(JsonVal::as_f64),
+                Some(16.0),
+                "reasoning_tokens counts tokens up to and including forced </think> (15 + 1 = 16)"
+            );
+
+            // 2. Anthropic /v1/messages: verifies params.thinking_mode fix + thinking reserve splits thinking + text!
+            let req_anth = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "max_tokens":20,
+                "temperature":0,
+                "thinking":{"type":"enabled","budget_tokens":1024},
+                "messages":[{"role":"user","content":"solve this"}]
+            }"#;
+            let resp_a = handle_anthropic_messages(&driver, &tok, req_anth, &|| false);
+            assert!(resp_a.starts_with("HTTP/1.1 200 OK"), "{resp_a}");
+            let ja = parse_json(resp_a.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let blocks = ja.get("content").unwrap().as_arr().unwrap();
+            assert!(
+                blocks.iter().any(|b| b.get("type").and_then(JsonVal::as_str) == Some("thinking")),
+                "Anthropic response must include thinking block: {resp_a}"
+            );
+            assert!(
+                blocks.iter().any(|b| b.get("type").and_then(JsonVal::as_str) == Some("text")
+                    && !b.get("text").and_then(JsonVal::as_str).unwrap_or("").is_empty()),
+                "Anthropic response must include non-empty text block after forced </think>: {resp_a}"
+            );
+
+            // 3. OpenAI /v1/responses: closes </think> and produces final assistant output message!
+            let resp_store = response_store::ResponseStore::new(response_store::StoreLimits {
+                max_responses: 16,
+                max_bytes: 1 << 20,
+                ttl: None,
+            });
+            let req_resp = http_post(
+                "/v1/responses",
+                r#"{
+                    "model":"deepseek-v4.1-flash-1214",
+                    "input":"solve this",
+                    "temperature":0,
+                    "max_output_tokens":20,
+                    "reasoning":{"effort":"medium"}
+                }"#,
+            );
+            let mut resp_out: Vec<u8> = Vec::new();
+            assert!(
+                responses::serve(&driver, &tok, &resp_store, false, req_resp, &mut resp_out, &|| false)
+                    .is_none()
+            );
+            let resp_s = String::from_utf8(resp_out).unwrap();
+            assert!(resp_s.starts_with("HTTP/1.1 200 OK"), "{resp_s}");
+            let jr = parse_json(resp_s.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let outputs = jr.get("output").unwrap().as_arr().unwrap();
+            assert!(
+                outputs.iter().any(|o| o.get("type").and_then(JsonVal::as_str) == Some("message")),
+                "Responses API must emit final assistant message after forced </think>: {resp_s}"
+            );
+
+            // (c) No-op cases:
+            // (c1) max_tokens < min_max_tokens (12 < 16) -> never forces </think> -> content stays empty!
+            let req_short = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "thinking":true,
+                "temperature":0,
+                "max_tokens":12,
+                "messages":[{"role":"user","content":"short"}]
+            }"#;
+            let resp_short = handle_chat_completions(&driver, &tok, req_short, &|| false);
+            assert!(resp_short.starts_with("HTTP/1.1 200 OK"), "{resp_short}");
+            let js = parse_json(resp_short.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let msg_s = js.get("choices").unwrap().as_arr().unwrap()[0]
+                .get("message")
+                .unwrap();
+            assert_eq!(
+                msg_s.get("content").and_then(JsonVal::as_str).unwrap_or(""),
+                "",
+                "max_tokens < min_max_tokens must not force </think>"
+            );
+
+            // (c2) thinking: false -> never forces </think> (all 20 tokens are plain content, zero reasoning)
+            let req_nothink = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "thinking":false,
+                "temperature":0,
+                "max_tokens":20,
+                "messages":[{"role":"user","content":"no think"}]
+            }"#;
+            let resp_nt = handle_chat_completions(&driver, &tok, req_nothink, &|| false);
+            assert!(resp_nt.starts_with("HTTP/1.1 200 OK"), "{resp_nt}");
+            let jnt = parse_json(resp_nt.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let msg_nt = jnt.get("choices").unwrap().as_arr().unwrap()[0]
+                .get("message")
+                .unwrap();
+            assert!(
+                !msg_nt
+                    .get("content")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .contains(encoding1214::THINK_END),
+                "non-thinking request must not receive forced </think>"
+            );
+
+            // (c3) ignore_eos: true -> reserve must not fire
+            let req_ieos = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "thinking":true,
+                "ignore_eos":true,
+                "temperature":0,
+                "max_tokens":20,
+                "messages":[{"role":"user","content":"ignore eos"}]
+            }"#;
+            let resp_ie = handle_chat_completions(&driver, &tok, req_ieos, &|| false);
+            assert!(resp_ie.starts_with("HTTP/1.1 200 OK"), "{resp_ie}");
+            let jie = parse_json(resp_ie.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let msg_ie = jie.get("choices").unwrap().as_arr().unwrap()[0]
+                .get("message")
+                .unwrap();
+            assert_eq!(
+                msg_ie.get("content").and_then(JsonVal::as_str).unwrap_or(""),
+                "",
+                "ignore_eos=true must disable thinking reserve"
+            );
+        }
+
+        // (d) Composition with `json_schema`:
+        // (d1) Direct forced </think> at generated == 1 (BEFORE mock's natural </think> at generated == 2!)
+        //      arms deferred JSON schema cleanly on the very next token and produces valid JSON!
+        {
+            let rf = parse_json(
+                r#"{
+                    "type":"json_schema",
+                    "json_schema":{
+                        "name":"ok_obj",
+                        "strict":true,
+                        "schema":{
+                            "type":"object",
+                            "properties":{"ok":{"type":"boolean"}},
+                            "required":["ok"],
+                            "additionalProperties":false
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+            let compiled = json_schema::compile_chat_response_format(&rf).unwrap().unwrap();
+            let mask = Arc::new(compiled.into_mask(tok.grammar_vocab(), Some(think_end_id as u32)));
+            let hooks = json_schema::SchemaSession::new(Arc::clone(&mask)).into_c_hooks();
+
+            let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+            let p = ffi::Ds41ReqParams {
+                request_id: req_id,
+                seed: 7,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 32,
+                reasoning_effort: 100,
+                thinking_mode: 1,
+            };
+            assert_eq!(eng.submit(&p, &[0, 5, 6]), ffi::DS41_OK);
+            // reserve = 31 => budget = 32 - 31 = 1 (fires at index 1, before mock's natural </think> at index 2!)
+            assert_eq!(eng.set_thinking_reserve(req_id, think_end_id, 31), ffi::DS41_OK);
+            assert_eq!(eng.set_request_grammar(req_id, Some(hooks)), ffi::DS41_OK);
+
+            let mut out = [ffi::Ds41StepToken::default(); 8];
+            let mut emitted = Vec::new();
+            let mut finish_reason = 0u8;
+            for _ in 0..48 {
+                let n = eng.step(&mut out).unwrap();
+                for t in &out[..n] {
+                    if t.request_id == req_id {
+                        emitted.push(t.token_id);
+                        if t.is_finished != 0 {
+                            finish_reason = t.finish_reason;
+                        }
+                    }
+                }
+                if finish_reason != 0 {
+                    break;
+                }
+            }
+            assert_eq!(finish_reason, 1, "JSON schema must complete cleanly after forced </think>");
+            assert!(emitted.len() >= 3);
+            assert_ne!(emitted[0], think_end_id, "index 0 must remain unmasked reasoning");
+            assert_eq!(
+                emitted[1], think_end_id,
+                "thinking reserve must force </think> at index 1 before mock's natural index 2"
+            );
+            let decoded_json = tok.decode(&emitted[2..]);
+            let obj = parse_json(&decoded_json)
+                .unwrap_or_else(|e| panic!("post-</think> output must be valid JSON: {decoded_json:?} ({e})"));
+            assert!(obj.get("ok").and_then(JsonVal::as_bool).is_some());
+        }
+
+        // (d2) Natural </think> before budget with json_schema via full HTTP handler -> no-op, valid JSON!
+        {
+            let _js_guard = json_schema::TestJsonSchemaGuard::set(true);
+            let _tr_guard = TestThinkingReserveGuard::set(ThinkingReserveConfig {
+                reserve_tokens: 16,
+                min_max_tokens: 16,
+                max_pct: 50,
+            });
+            let req_js_think = r#"{
+                "model":"deepseek-v4.1-flash-1214",
+                "thinking":true,
+                "temperature":0,
+                "max_tokens":64,
+                "messages":[{"role":"user","content":"think then json"}],
+                "response_format":{
+                    "type":"json_schema",
+                    "json_schema":{
+                        "name":"flag_resp",
+                        "strict":true,
+                        "schema":{
+                            "type":"object",
+                            "properties":{"ok":{"type":"boolean"}},
+                            "required":["ok"],
+                            "additionalProperties":false
+                        }
+                    }
+                }
+            }"#;
+            let resp = handle_chat_completions(&driver, &tok, req_js_think, &|| false);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let body = resp.split("\r\n\r\n").nth(1).unwrap();
+            let parsed = parse_json(body).unwrap();
+            let msg = parsed.get("choices").unwrap().as_arr().unwrap()[0]
+                .get("message")
+                .unwrap();
+            let content = msg.get("content").and_then(JsonVal::as_str).unwrap();
+            let obj = parse_json(content).unwrap();
+            assert!(obj.get("ok").and_then(JsonVal::as_bool).is_some());
         }
     }
 }

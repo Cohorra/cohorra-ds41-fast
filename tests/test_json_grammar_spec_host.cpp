@@ -630,6 +630,181 @@ void test_mock_engine_c_api_grammar_lifecycle() {
     ds41_engine_destroy(eng);
 }
 
+void test_thinking_reserve_singleton_mask_and_state_machine() {
+    // 1. Standalone singleton mask row (no existing grammar row)
+    const uint32_t words = ds41::grammar::vocab_words(ds41::kVocabSize);
+    ds41::grammar::StagedGrammarMasks staged;
+    staged.reset(3, words);
+    constexpr int32_t kLiveThinkEnd = 128822;
+    assert(ds41::grammar::apply_singleton_token_mask_row(
+        staged, 1u, words, kLiveThinkEnd, /*has_existing_grammar_row=*/false));
+    assert(staged.row_active[0] == 0u && staged.row_active[1] == 1u && staged.row_active[2] == 0u);
+    assert(ds41::grammar::find_single_forced_token(staged.row_ptr(1), ds41::kVocabSize) == kLiveThinkEnd);
+    assert(ds41::grammar::bit_allowed(staged.row_ptr(1), words, kLiveThinkEnd));
+    assert(!ds41::grammar::bit_allowed(staged.row_ptr(1), words, ds41::kEosTokenId));
+
+    // 2. Intersecting with unarmed json_schema row (`UnarmedNoEos`: all tokens except EOS allowed)
+    staged.reset(1, words);
+    staged.row_active[0] = 1u;
+    std::memset(staged.row_ptr(0), 0xFF, static_cast<size_t>(words) * sizeof(uint32_t));
+    staged.row_ptr(0)[0] &= ~(1u << static_cast<uint32_t>(ds41::kEosTokenId)); // EOS forbidden
+    assert(ds41::grammar::apply_singleton_token_mask_row(
+        staged, 0u, words, kLiveThinkEnd, /*has_existing_grammar_row=*/true));
+    assert(staged.row_active[0] == 1u);
+    assert(ds41::grammar::find_single_forced_token(staged.row_ptr(0), ds41::kVocabSize) == kLiveThinkEnd);
+
+    // 3. Already-armed grammar row forbidding </think> (e.g. only '{' allowed) MUST return false
+    //    and leave the existing grammar mask untouched (never create an empty mask)!
+    staged.reset(1, words);
+    staged.row_active[0] = 1u;
+    ToyGrammarCtx::set_bit(staged.row_ptr(0), words, kTokLBrace);
+    assert(!ds41::grammar::apply_singleton_token_mask_row(
+        staged, 0u, words, kLiveThinkEnd, /*has_existing_grammar_row=*/true));
+    assert(staged.row_active[0] == 1u);
+    assert(ds41::grammar::find_single_forced_token(staged.row_ptr(0), ds41::kVocabSize) == kTokLBrace);
+
+    // 4. Bounds / invalid inputs fail closed
+    assert(!ds41::grammar::apply_singleton_token_mask_row(staged, 0u, words, -1, false));
+    assert(!ds41::grammar::apply_singleton_token_mask_row(staged, 5u, words, kLiveThinkEnd, false));
+    assert(!ds41::grammar::apply_singleton_token_mask_row(staged, 0u, words + 1u, kLiveThinkEnd, false));
+    assert(!ds41::grammar::apply_singleton_token_mask_row(
+        staged, 0u, words, static_cast<int32_t>(words * 32u), false));
+
+    // 5. Mock engine C ABI lifecycle & composition with grammar hooks
+    ds41_init_cfg_t cfg{};
+    cfg.abi_version    = DS41_ABI_VERSION;
+    cfg.rank           = 0;
+    cfg.world_size     = 1;
+    cfg.max_model_len  = 4096;
+    cfg.kv_pool_tokens = 8192;
+    cfg.max_slots      = 4;
+
+    ds41_engine_t* eng = nullptr;
+    assert(ds41_engine_create(&cfg, &eng) == DS41_OK && eng != nullptr);
+
+    // Invalid args / not found
+    assert(ds41_engine_set_thinking_reserve(nullptr, 1ULL, kLiveThinkEnd, 4) == DS41_ERR_INVALID_ARG);
+    assert(ds41_engine_set_thinking_reserve(eng, 9999ULL, kLiveThinkEnd, 4) == DS41_ERR_NOT_FOUND);
+
+    const int32_t prompt[2] = {0, 10};
+    ds41_req_params_t p{};
+    p.request_id  = 101ULL;
+    p.seed        = 11ULL;
+    p.temperature = 0.0f;
+    p.top_p       = 1.0f;
+    p.max_tokens  = 12;
+    assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+
+    // Reject invalid token IDs and invalid reserve_tokens >= max_tokens
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, -1, 4) == DS41_ERR_INVALID_ARG);
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, ds41::kVocabSize, 4) == DS41_ERR_INVALID_ARG);
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, kLiveThinkEnd, 12) == DS41_ERR_INVALID_ARG);
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, kLiveThinkEnd, 13) == DS41_ERR_INVALID_ARG);
+
+    // Arm with dynamic non-mock ID (128822) and reserve=4 => budget = 8, then clear with 0, then re-arm!
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, kLiveThinkEnd, 4) == DS41_OK);
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, -1, 0) == DS41_OK);
+    assert(ds41_engine_set_thinking_reserve(eng, 101ULL, kLiveThinkEnd, 4) == DS41_OK);
+
+    std::vector<int32_t> emitted;
+    bool finished = false;
+    for (int step = 0; step < 20 && !finished; ++step) {
+        ds41_step_token_t out[4]{};
+        size_t n = 0;
+        assert(ds41_engine_step(eng, out, 4, &n) == DS41_OK);
+        if (step == 0) {
+            // Once stepped, late reserve modification must be rejected
+            assert(ds41_engine_set_thinking_reserve(eng, 101ULL, kLiveThinkEnd, 2) == DS41_ERR_INVALID_ARG);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (out[i].request_id == 101ULL) {
+                emitted.push_back(out[i].token_id);
+                if (out[i].is_finished) finished = true;
+            }
+        }
+    }
+    assert(finished && emitted.size() == 12u);
+    for (size_t i = 0; i < 8u; ++i) assert(emitted[i] != kLiveThinkEnd);
+    assert(emitted[8] == kLiveThinkEnd);
+    for (size_t i = 9u; i < 12u; ++i) assert(emitted[i] != kLiveThinkEnd);
+
+    // Composition with deferred grammar (ToyGrammarCtx defer_tok = kTokThinkEnd):
+    // max_tokens = 12, reserve = 10 => budget = 2 (forces kTokThinkEnd at index 2),
+    // then grammar arms on index 3 and completes `{"a":<digit>}` cleanly!
+    {
+        std::atomic<int> d_ctr{0};
+        p.request_id = 102ULL;
+        p.max_tokens = 12;
+        assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+        auto h_def = ToyGrammarCtx::make_hooks(kTokThinkEnd, &d_ctr);
+        assert(ds41_engine_set_request_grammar(eng, 102ULL, &h_def) == DS41_OK);
+        assert(ds41_engine_set_thinking_reserve(eng, 102ULL, kTokThinkEnd, 10) == DS41_OK);
+
+        std::vector<int32_t> g_out;
+        uint8_t fin_reason = 0u;
+        for (int step = 0; step < 20 && fin_reason == 0u; ++step) {
+            ds41_step_token_t out[4]{};
+            size_t n = 0;
+            assert(ds41_engine_step(eng, out, 4, &n) == DS41_OK);
+            for (size_t i = 0; i < n; ++i) {
+                if (out[i].request_id == 102ULL) {
+                    g_out.push_back(out[i].token_id);
+                    if (out[i].is_finished) fin_reason = out[i].finish_reason;
+                }
+            }
+        }
+        assert(fin_reason == 1u);
+        assert(g_out.size() == 8u); // 2 reasoning + </think> + 5 JSON tokens
+        assert(g_out[0] != kTokThinkEnd && g_out[1] != kTokThinkEnd);
+        assert(g_out[2] == kTokThinkEnd);
+        assert(g_out[3] == kTokLBrace && g_out[4] == kTokKeyA && g_out[5] == kTokColon &&
+               (g_out[6] == kTokDigit1 || g_out[6] == kTokDigit2) && g_out[7] == kTokRBrace);
+        assert(d_ctr.load() == 1);
+    }
+
+    // Composition with ALREADY-ARMED grammar forbidding kTokThinkEnd:
+    // reserve fires at budget=1 while grammar requires kTokKeyA (42) -> must NOT fault or create empty mask!
+    {
+        std::atomic<int> d_ctr{0};
+        p.request_id = 103ULL;
+        p.max_tokens = 12;
+        assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+        auto h_arm = ToyGrammarCtx::make_hooks(-1, &d_ctr);
+        assert(ds41_engine_set_request_grammar(eng, 103ULL, &h_arm) == DS41_OK);
+        assert(ds41_engine_set_thinking_reserve(eng, 103ULL, kTokThinkEnd, 11) == DS41_OK);
+
+        std::vector<int32_t> g_out;
+        uint8_t fin_reason = 0u;
+        for (int step = 0; step < 20 && fin_reason == 0u; ++step) {
+            ds41_step_token_t out[4]{};
+            size_t n = 0;
+            assert(ds41_engine_step(eng, out, 4, &n) == DS41_OK);
+            for (size_t i = 0; i < n; ++i) {
+                if (out[i].request_id == 103ULL) {
+                    g_out.push_back(out[i].token_id);
+                    if (out[i].is_finished) fin_reason = out[i].finish_reason;
+                }
+            }
+        }
+        assert(fin_reason == 1u);
+        assert(g_out.size() == 5u);
+        assert(g_out[0] == kTokLBrace && g_out[1] == kTokKeyA && g_out[2] == kTokColon &&
+               (g_out[3] == kTokDigit1 || g_out[3] == kTokDigit2) && g_out[4] == kTokRBrace);
+        assert(d_ctr.load() == 1);
+    }
+
+    // max_tokens == 1 must reject any positive reserve_tokens
+    {
+        p.request_id = 104ULL;
+        p.max_tokens = 1;
+        assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+        assert(ds41_engine_set_thinking_reserve(eng, 104ULL, kLiveThinkEnd, 1) == DS41_ERR_INVALID_ARG);
+        assert(ds41_engine_abort_all(eng) == DS41_OK);
+    }
+
+    ds41_engine_destroy(eng);
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +813,7 @@ int main() {
     test_tp4_sharded_masked_argmax_0ulp_parity_and_fault_guard();
     test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think();
     test_mock_engine_c_api_grammar_lifecycle();
-    std::printf("PASS: test_json_grammar_spec_host (all 5 suites)\n");
+    test_thinking_reserve_singleton_mask_and_state_machine();
+    std::printf("PASS: test_json_grammar_spec_host (all 6 suites)\n");
     return 0;
 }

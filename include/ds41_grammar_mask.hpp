@@ -390,6 +390,41 @@ struct StagedGrammarMasks {
     }
 };
 
+// Restricts `staged` row `row_idx` to singleton token `tok_id` for one-shot rank-0 thinking
+// reserve closure (`</think>`).
+// Returns `true` if the row was masked to singleton `tok_id`, or `false` if an existing active
+// grammar row already forbade `tok_id` (e.g. grammar already armed in JSON schema) so the
+// existing grammar mask is left untouched and no empty mask is ever created.
+inline bool apply_singleton_token_mask_row(
+    StagedGrammarMasks& staged,
+    size_t row_idx,
+    uint32_t vocab_words_cnt,
+    int32_t tok_id,
+    bool has_existing_grammar_row
+) noexcept {
+    if (tok_id < 0 || vocab_words_cnt == 0u ||
+        row_idx >= staged.row_active.size() ||
+        staged.v_words != vocab_words_cnt ||
+        staged.masks.size() < (row_idx + 1u) * static_cast<size_t>(vocab_words_cnt)) {
+        return false;
+    }
+    const uint32_t word = static_cast<uint32_t>(tok_id) >> 5u;
+    const uint32_t bit  = 1u << (static_cast<uint32_t>(tok_id) & 31u);
+    if (word >= vocab_words_cnt) {
+        return false;
+    }
+    uint32_t* const row_ptr = staged.row_ptr(static_cast<int32_t>(row_idx));
+    if (has_existing_grammar_row && staged.row_active[row_idx] != 0u) {
+        if ((row_ptr[word] & bit) == 0u) {
+            return false;
+        }
+    }
+    std::memset(row_ptr, 0, static_cast<size_t>(vocab_words_cnt) * sizeof(uint32_t));
+    row_ptr[word] = bit;
+    staged.row_active[row_idx] = 1u;
+    return true;
+}
+
 // Exact host FP64 Philox4x32 Gumbel-Max / greedy sampler matching `rt_lm_head_local_argmax_kernel`
 // bit-for-bit across both single-rank (W=1) and vocab-sharded TP4 (W=4) reductions.
 struct MaskedArgmaxResult {

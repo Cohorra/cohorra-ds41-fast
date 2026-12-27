@@ -40,6 +40,21 @@ struct MockReq {
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
     ds41::grammar::GrammarController grammar;
+    int32_t think_end_token_id   = -1;
+    int32_t think_reserve_budget = 0;
+    bool    think_end_seen       = false;
+
+    bool think_reserve_pending() const noexcept {
+        return think_reserve_budget > 0 && !think_end_seen && think_end_token_id >= 0;
+    }
+    bool think_reserve_due_now() const noexcept {
+        return think_reserve_pending() && generated >= think_reserve_budget;
+    }
+    void note_emitted_token_for_think_reserve(int32_t tok) noexcept {
+        if (think_reserve_budget > 0 && !think_end_seen && tok == think_end_token_id) {
+            think_end_seen = true;
+        }
+    }
 };
 
 struct MockPrefixEntry {
@@ -666,6 +681,34 @@ ds41_status_t ds41_engine_set_request_grammar(
     return DS41_OK;
 }
 
+ds41_status_t ds41_engine_set_thinking_reserve(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    int32_t think_end_token_id,
+    int32_t reserve_tokens
+) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    auto it = engine->reqs.find(request_id);
+    if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+    auto& r = it->second;
+    if (r.stepped || r.cancelled) return DS41_ERR_INVALID_ARG;
+    if (reserve_tokens <= 0) {
+        r.think_end_token_id   = -1;
+        r.think_reserve_budget = 0;
+        r.think_end_seen       = false;
+        return DS41_OK;
+    }
+    if (think_end_token_id < 0 || think_end_token_id >= ds41::kVocabSize ||
+        r.params.max_tokens <= 1 || reserve_tokens >= r.params.max_tokens) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    r.think_end_token_id   = think_end_token_id;
+    r.think_reserve_budget = r.params.max_tokens - reserve_tokens;
+    r.think_end_seen       = false;
+    return DS41_OK;
+}
+
 ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
@@ -778,6 +821,12 @@ ds41_status_t ds41_engine_step_early(
             if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_staged.masks.data(), g_staged.row_active.data())) {
                 grammar_fault = true;
             } else {
+                if (r.think_reserve_due_now()) {
+                    if (!ds41::grammar::apply_singleton_token_mask_row(
+                            g_staged, 0u, g_words, r.think_end_token_id, /*has_existing_grammar_row=*/true)) {
+                        r.think_end_seen = true;
+                    }
+                }
                 const bool active = g_staged.row_active[0] != 0u;
                 const uint32_t* mask_row = active ? g_staged.row_ptr(0) : nullptr;
                 const auto allowed_id = [&](int32_t id) -> bool {
@@ -845,6 +894,19 @@ ds41_status_t ds41_engine_step_early(
                     grammar_fault = true;
                 }
             }
+        } else if (r.think_reserve_due_now()) {
+            g_staged.reset(1, g_words);
+            if (!ds41::grammar::apply_singleton_token_mask_row(
+                    g_staged, 0u, g_words, r.think_end_token_id, /*has_existing_grammar_row=*/false)) {
+                grammar_fault = true;
+            } else {
+                const int32_t forced = ds41::grammar::find_single_forced_token(g_staged.row_ptr(0), ds41::kVocabSize);
+                if (forced < 0) {
+                    grammar_fault = true;
+                } else {
+                    tok = forced;
+                }
+            }
         } else {
             const int glp_shift = r.glp_active ? 17 : 0;
             for (int i = 0; i < kMockVocab; ++i) {
@@ -866,6 +928,7 @@ ds41_status_t ds41_engine_step_early(
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
         r.sam.append_tokens(&tok, 1);
         r.generated++;
+        r.note_emitted_token_for_think_reserve(tok);
 
         engine->metrics.emitted_tokens_total += 1;
 

@@ -200,6 +200,31 @@ struct ActiveReq {
     bool                  vision_no_park = false; // image request with DS41_PREFIX_XMODAL=0
     // Per-request constrained JSON-schema grammar controller (inactive / zero overhead by default).
     ds41::grammar::GrammarController grammar;
+    // Per-request opt-in thinking reserve (rank 0 only; inactive / zero overhead by default).
+    int32_t think_end_token_id   = -1;
+    int32_t think_reserve_budget = 0; // max_tokens - reserve_tokens (> 0 when armed)
+    bool    think_end_seen       = false;
     bool                  stepped = false;
+
+    bool think_reserve_pending() const noexcept {
+        return think_reserve_budget > 0 && !think_end_seen && think_end_token_id >= 0;
+    }
+    bool think_reserve_due_now() const noexcept {
+        return think_reserve_pending() && generated >= think_reserve_budget;
+    }
+    int32_t think_reserve_remaining() const noexcept {
+        return think_reserve_pending() ? std::max<int32_t>(0, think_reserve_budget - generated) : 0;
+    }
+    int32_t effective_draft_remaining_tokens() const noexcept {
+        const int32_t rem_max = std::max<int32_t>(0, params.max_tokens - generated);
+        if (!think_reserve_pending()) return rem_max;
+        const int32_t rem_think = std::max<int32_t>(0, think_reserve_budget - generated);
+        return std::min(rem_max, rem_think);
+    }
+    void note_emitted_token_for_think_reserve(int32_t tok) noexcept {
+        if (think_reserve_budget > 0 && !think_end_seen && tok == think_end_token_id) {
+            think_end_seen = true;
+        }
+    }
 };
 

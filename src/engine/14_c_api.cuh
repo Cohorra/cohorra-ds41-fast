@@ -4162,6 +4162,45 @@ ds41_status_t ds41_engine_set_request_grammar(
     }
 }
 
+ds41_status_t ds41_engine_set_thinking_reserve(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    int32_t think_end_token_id,
+    int32_t reserve_tokens
+) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (!engine->use_tp4_runtime && reserve_tokens > 0) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        auto it = engine->reqs.find(request_id);
+        if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+        auto& r = it->second;
+        if (r.stepped || r.cancelled || r.faulted()) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        if (reserve_tokens <= 0) {
+            r.think_end_token_id   = -1;
+            r.think_reserve_budget = 0;
+            r.think_end_seen       = false;
+            return DS41_OK;
+        }
+        if (think_end_token_id < 0 || think_end_token_id >= ds41::kVocabSize ||
+            r.params.max_tokens <= 1 || reserve_tokens >= r.params.max_tokens) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        r.think_end_token_id   = think_end_token_id;
+        r.think_reserve_budget = r.params.max_tokens - reserve_tokens;
+        r.think_end_seen       = false;
+        return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
 ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {

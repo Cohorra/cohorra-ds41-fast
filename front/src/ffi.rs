@@ -400,6 +400,8 @@ type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -
 type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
 type FnSetRequestGrammar =
     unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+type FnSetThinkingReserve =
+    unsafe extern "C" fn(*mut c_void, u64, i32, i32) -> i32;
 
 /// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
@@ -586,6 +588,7 @@ pub struct LoadedEngine {
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
+    fn_set_thinking_reserve: Option<FnSetThinkingReserve>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -722,6 +725,8 @@ impl LoadedEngine {
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
                 sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+            let fn_set_thinking_reserve: Option<FnSetThinkingReserve> =
+                sym("ds41_engine_set_thinking_reserve").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetThinkingReserve>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -813,6 +818,7 @@ impl LoadedEngine {
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
+                fn_set_thinking_reserve,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -1275,6 +1281,23 @@ impl LoadedEngine {
             }
             None => unsafe { f(self.eng, req_id, std::ptr::null()) },
         }
+    }
+
+    pub fn supports_thinking_reserve(&self) -> bool {
+        self.fn_set_thinking_reserve.is_some()
+    }
+
+    /// Attach or clear opt-in rank-0 thinking reserve (`</think>` forced at `max_tokens - reserve_tokens`).
+    pub fn set_thinking_reserve(
+        &self,
+        req_id: u64,
+        think_end_token_id: i32,
+        reserve_tokens: i32,
+    ) -> i32 {
+        let Some(f) = self.fn_set_thinking_reserve else {
+            return DS41_ERR_INVALID_ARG;
+        };
+        unsafe { f(self.eng, req_id, think_end_token_id, reserve_tokens) }
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

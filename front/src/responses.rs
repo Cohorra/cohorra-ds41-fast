@@ -1289,6 +1289,13 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
+    let thinking_reserve = crate::resolve_thinking_reserve(
+        crate::ThinkingReserveConfig::from_env(),
+        tokenizer,
+        params.thinking_mode != 0,
+        submit_opts.ignore_eos != 0,
+        params.max_tokens,
+    );
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
@@ -1298,6 +1305,7 @@ fn create<B: EngineBackend>(
         images,
         submit_opts,
         grammar,
+        thinking_reserve,
         crate::generation_timeout(request.stream),
         disconnected,
     ) {
