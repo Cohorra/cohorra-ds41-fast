@@ -768,7 +768,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         }
     }
 
-    extern __shared__ __align__(128) uint8_t sm_raw[];
+    extern __shared__ __align__(1024) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<SmemW1W3P24dWs*>(sm_raw);
     if (tid == 0) {
         sm.meta.it      = it;
@@ -1154,7 +1154,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
         }
     }
 
-    extern __shared__ __align__(128) uint8_t sm_raw[];
+    extern __shared__ __align__(1024) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<Smem384<M_TILE>*>(sm_raw);
     if (tid == 0) {
         ds41::prefill_tma::tma_mbar_init(&sm.mbar[0], 1u);

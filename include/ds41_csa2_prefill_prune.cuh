@@ -64,6 +64,66 @@ inline constexpr int kPerQCnd                 = 256;  // 256 candidate slots/que
 inline constexpr int kSeedMaxPages            = 16;   // up to 16 seed pages (1,024 keys >= 512)
 inline constexpr int kDefaultMinContext       = 16384; // GB10 silicon-proven net-win default: context >= 16K & c_len >= 16K!
 inline constexpr int kDefaultMinCompressedLen = 16384; // c_len >= 16384 (256+ pages -> 1.10x..7.93x strict net speedup!)
+inline constexpr float kCertSummationRelErr   = 2.0e-5f; // > 2*gamma_32 + u (~3.88e-6) with >5x Higham safety margin
+inline constexpr float kCertSummationAbsErr   = 1.0e-34f; // > 1e6 * 32 * FLT_TRUE_MIN (subnormal underflow bound)
+
+#if defined(__CUDACC__)
+#define DS41_CSA2_PRUNE_HD __host__ __device__ __forceinline__
+#else
+#define DS41_CSA2_PRUNE_HD inline
+#endif
+
+// Shared exact Higham per-head UB contribution & 32-head summation error bound
+// (handles w > 0, w < 0, w == 0, and fails closed to +INF on ANY non-finite value).
+DS41_CSA2_PRUNE_HD float csa2_cert_head_ub_term(
+    float dc, float qnl, float qnh, float rl, float rh, float w, float& abs_out
+) noexcept {
+#if defined(__CUDA_ARCH__)
+    const float inf_f   = CUDART_INF_F;
+    const float rad_raw = fmaf(qnl, rl, qnh * rh);
+    const float rad     = fmaf(rad_raw, 1.00001f, 1e-35f);
+    if (!isfinite(dc) || !isfinite(rad) || !isfinite(w) || !isfinite(qnl) || !isfinite(qnh) || !isfinite(rl) || !isfinite(rh)) {
+        abs_out = inf_f;
+        return inf_f;
+    }
+    const float hi_relu = fmaxf(dc + rad, 0.0f);
+    abs_out = fabsf(w) * hi_relu;
+    if (w > 0.0f) return hi_relu * w;
+    if (w < 0.0f) return fmaxf(dc - rad, 0.0f) * w;
+    return 0.0f;
+#else
+    const float inf_f   = std::numeric_limits<float>::infinity();
+    const float rad_raw = std::fma(qnl, rl, qnh * rh);
+    const float rad     = std::fma(rad_raw, 1.00001f, 1e-35f);
+    if (!std::isfinite(dc) || !std::isfinite(rad) || !std::isfinite(w) ||
+        !std::isfinite(qnl) || !std::isfinite(qnh) || !std::isfinite(rl) || !std::isfinite(rh)) {
+        abs_out = inf_f;
+        return inf_f;
+    }
+    const float hi_relu = std::fmax(dc + rad, 0.0f);
+    abs_out = std::fabs(w) * hi_relu;
+    if (w > 0.0f) return hi_relu * w;
+    if (w < 0.0f) return std::fmax(dc - rad, 0.0f) * w;
+    return 0.0f;
+#endif
+}
+
+DS41_CSA2_PRUNE_HD float csa2_cert_finalize_ub(float s_ub, float s_abs) noexcept {
+#if defined(__CUDA_ARCH__)
+    if (!isfinite(s_ub) || !isfinite(s_abs)) return CUDART_INF_F;
+    const float err_mag = fmaxf(s_abs, fabsf(s_ub));
+    const float raw = fmaf(kCertSummationRelErr, err_mag, s_ub) + kCertSummationAbsErr;
+    return isfinite(raw) ? nextafterf(raw, CUDART_INF_F) : CUDART_INF_F;
+#else
+    const float inf_f = std::numeric_limits<float>::infinity();
+    if (!std::isfinite(s_ub) || !std::isfinite(s_abs)) return inf_f;
+    const float err_mag = std::fmax(s_abs, std::fabs(s_ub));
+    const float raw = std::fma(kCertSummationRelErr, err_mag, s_ub) + kCertSummationAbsErr;
+    return std::isfinite(raw) ? std::nextafter(raw, inf_f) : inf_f;
+#endif
+}
+
+#undef DS41_CSA2_PRUNE_HD
 
 // 3-state env parser: -1 = unset (auto), 0 = force OFF, 1 = force ON
 inline int parse_env_tristate(const char* primary, const char* alias = nullptr) noexcept {
@@ -333,26 +393,15 @@ inline float page_ub_host(
         const float qnh = std::isfinite(q2_hi)
             ? std::nextafter(static_cast<float>(std::sqrt(q2_hi) * (1.0 + 1e-6)), std::numeric_limits<float>::infinity())
             : std::numeric_limits<float>::infinity();
-        const float rad_raw = std::fma(qnl, cert.r_lo_up, qnh * cert.r_hi_up);
-        const float rad = std::fma(rad_raw, 1.00001f, 1e-35f);
-        if (!std::isfinite(dc) || !std::isfinite(rad) || !std::isfinite(w)) {
+        float abs_h = 0.0f;
+        const float ub_h = csa2_cert_head_ub_term(dc, qnl, qnh, cert.r_lo_up, cert.r_hi_up, w, abs_h);
+        if (!std::isfinite(ub_h) || !std::isfinite(abs_h)) {
             return std::numeric_limits<float>::infinity();
         }
-        const float hi_relu = std::fmax(dc + rad, 0.0f);
-        s_abs += std::fabs(w) * hi_relu;
-        if (w > 0.0f) {
-            s_ub += hi_relu * w;
-        } else if (w < 0.0f) {
-            s_ub += std::fmax(dc - rad, 0.0f) * w;
-        }
+        s_abs += abs_h;
+        s_ub  += ub_h;
     }
-    if (!std::isfinite(s_ub) || !std::isfinite(s_abs)) {
-        return std::numeric_limits<float>::infinity();
-    }
-    const float raw = std::fma(2.0e-5f, s_abs, s_ub) + 1e-34f;
-    return std::isfinite(raw)
-        ? std::nextafter(raw, std::numeric_limits<float>::infinity())
-        : std::numeric_limits<float>::infinity();
+    return csa2_cert_finalize_ub(s_ub, s_abs);
 }
 
 } // namespace host_ref
@@ -563,20 +612,7 @@ __global__ __launch_bounds__(128, 4) void csa2_build_page_certs_kernel(
 __device__ __forceinline__ float csa2_head_ub_term(
     float dc, float qnl, float qnh, float rl, float rh, float w, float& abs_out
 ) {
-    const float rad_raw = fmaf(qnl, rl, qnh * rh);
-    const float rad     = fmaf(rad_raw, 1.00001f, 1e-35f);
-    if (!isfinite(dc) || !isfinite(rad) || !isfinite(w)) {
-        abs_out = CUDART_INF_F;
-        return CUDART_INF_F;
-    }
-    const float hi_relu = fmaxf(dc + rad, 0.0f);
-    abs_out = fabsf(w) * hi_relu;
-    if (w > 0.0f) {
-        return hi_relu * w;
-    } else if (w < 0.0f) {
-        return fmaxf(dc - rad, 0.0f) * w;
-    }
-    return 0.0f;
+    return csa2_cert_head_ub_term(dc, qnl, qnh, rl, rh, w, abs_out);
 }
 
 __device__ __forceinline__ float csa2_ub_mxf4_16pages_rs(
@@ -662,9 +698,7 @@ __device__ __forceinline__ float csa2_ub_mxf4_16pages_rs(
 
     const float s_ub  = ds41::longctx::lctx_reduce_scatter_4x4(ue0, uo0, ue1, uo1, g);
     const float s_abs = ds41::longctx::lctx_reduce_scatter_4x4(ae0, ao0, ae1, ao1, g);
-    if (!isfinite(s_ub) || !isfinite(s_abs)) return CUDART_INF_F;
-    const float raw = fmaf(2.0e-5f, s_abs, s_ub) + 1e-34f;
-    return isfinite(raw) ? nextafterf(raw, CUDART_INF_F) : CUDART_INF_F;
+    return csa2_cert_finalize_ub(s_ub, s_abs);
 }
 
 // ============================================================================

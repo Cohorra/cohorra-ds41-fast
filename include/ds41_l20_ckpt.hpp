@@ -84,14 +84,24 @@ inline uint64_t budget_from_env() noexcept {
     if (e && *e) v = std::strtol(e, nullptr, 10);
     return static_cast<uint64_t>(std::min<long>(8192, std::max<long>(128, v))) << 20;
 }
+// DS41_L20_CKPT_EARLY_POS: optional pinned early system-prompt window boundary (0 = off; 128..8192, multiple of 128).
+// Stores only window(early_pos) (~2.5 MiB), zero extra frontier rows; 0-ULP exact for forked turns with P >= early_pos + 2541.
+inline int32_t early_pos_from_env() noexcept {
+    const char* e = std::getenv("DS41_L20_CKPT_EARLY_POS");
+    if (!e || !*e) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    if (v < kGranule) return 0;
+    return static_cast<int32_t>(std::min<long>(8192, v)) / kGranule * kGranule;
+}
 
 // Startup agreement: ranks with another setting or format refuse to start. 0 when off.
 // Version 2: a refused resume empties the store on every rank.
 inline constexpr uint64_t kFormatVersion = 2; // layout, capture rule and resume protocol
-inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budget) noexcept {
+inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budget, int32_t early_pos = 0) noexcept {
     return !enabled ? 0ULL
                     : (0x4C3230ULL << 40) | (kFormatVersion << 32) |
-                          (static_cast<uint64_t>(step / kGranule) << 16) | ((budget >> 20) & 0xFFFFULL);
+                          (static_cast<uint64_t>((early_pos / kGranule) & 0xFF) << 24) |
+                          (static_cast<uint64_t>((step / kGranule) & 0xFF) << 16) | ((budget >> 20) & 0xFFFFULL);
 }
 
 // Boundaries of a prompt of `prompt_len` tokens, newest first. The first is the last page boundary below
@@ -389,17 +399,19 @@ public:
         int32_t hi = 0;
     };
 
-    void init(int32_t slots, uint64_t bytes, int32_t step, int32_t world) {
+    void init(int32_t slots, uint64_t bytes, int32_t step, int32_t world, int32_t early_pos = 0) {
         slots_.assign(static_cast<size_t>(std::max(0, slots)), Entry{});
         arena_ = std::make_shared<Arena>();
         arena_->init(bytes);
         step_ = step;
         world_ = world;
+        early_pos_ = (early_pos >= kGranule && early_pos % kGranule == 0) ? early_pos : 0;
     }
     bool ready() const noexcept { return arena_ && arena_->capacity() > 0; }
     uint64_t used() const noexcept { return arena_ ? arena_->used() : 0; }
     uint64_t capacity() const noexcept { return arena_ ? arena_->capacity() : 0; }
     int32_t step() const noexcept { return step_; }
+    int32_t early_pos() const noexcept { return early_pos_; }
     uint64_t evictions() const noexcept { return evictions_; }
 
     // Reserve memory for the chunk `shape` of a prompt of `prompt_len` tokens. Null if there is nothing to
@@ -416,16 +428,27 @@ public:
         if (all.empty()) return nullptr;
         Piece p;
         p.world = world_;
-        p.range = {shape, frontier_start(all.back(), std::max(shape.start, valid_from)), std::min(shape.end(), prompt_len)};
-        if (p.range.lo >= p.range.hi) return nullptr;
+        const int32_t f_lo = frontier_start(all.back(), std::max(shape.start, valid_from));
+        const int32_t f_hi = std::min(shape.end(), prompt_len);
+        p.range = {shape, std::min(f_lo, f_hi), f_hi};
         std::vector<int32_t> n(static_cast<size_t>(world_), 0);
-        for (const int32_t c : capture_boundaries(shape.start, shape.a_rows + shape.b_rows, prompt_len, step_)) {
+        auto add_boundary = [&](int32_t c) {
+            if (static_cast<int32_t>(p.boundaries.size()) >= kMaxBoundaries) return;
+            if (std::find(p.boundaries.begin(), p.boundaries.end(), c) != p.boundaries.end()) return;
             const int32_t o = window_owner(shape, c, world_);
-            if (o < 0 || c - kGranule < valid_from) continue;
+            if (o < 0 || c - kGranule < valid_from) return;
             p.boundaries.push_back(c);
             p.owners.push_back(o);
             p.window_slots = std::max(p.window_slots, ++n[static_cast<size_t>(o)]);
+        };
+        if (early_pos_ > 0 && early_pos_ < prompt_len &&
+            early_pos_ - kGranule >= shape.start && early_pos_ <= shape.end()) {
+            add_boundary(early_pos_);
         }
+        for (const int32_t c : capture_boundaries(shape.start, shape.a_rows + shape.b_rows, prompt_len, step_)) {
+            add_boundary(c);
+        }
+        if (p.range.lo >= p.range.hi && p.boundaries.empty()) return nullptr;
         for (int32_t r = 0; r < world_; ++r) p.max_rows = std::max(p.max_rows, p.rows_on(r));
         // Evict only if that makes room: the slot's own pieces stay, and a chunk that ran unsplit can need
         // more than the whole buffer.
@@ -451,7 +474,9 @@ public:
         if (e.epoch != epoch) e = Entry{};
         e.epoch = epoch;
         e.lru = ++tick_;
-        e.parts.push_back({piece, piece->range.lo, piece->range.hi});
+        if (piece->range.lo < piece->range.hi) {
+            e.parts.push_back({piece, piece->range.lo, piece->range.hi});
+        }
         for (const int32_t c : piece->boundaries) e.windows.push_back({c, piece});
         trim(e);
     }
@@ -543,12 +568,27 @@ private:
         std::sort(e.windows.begin(), e.windows.end(), [](const Window& a, const Window& b) { return a.c > b.c; });
         e.windows.erase(std::unique(e.windows.begin(), e.windows.end(), [](const Window& a, const Window& b) { return a.c == b.c; }), e.windows.end());
         const int32_t end = e.parts.empty() ? 0 : e.parts.back().hi;
+        Window early_win{};
+        bool has_early = false;
+        if (early_pos_ > 0) {
+            for (auto it = e.windows.begin(); it != e.windows.end(); ++it) {
+                if (it->c == early_pos_) {
+                    early_win = *it;
+                    has_early = true;
+                    e.windows.erase(it);
+                    break;
+                }
+            }
+        }
         while (!e.windows.empty() && (static_cast<int32_t>(e.windows.size()) > kMaxBoundaries || end - e.windows.back().c > kMaxReach)) {
             e.windows.pop_back();
         }
         const int32_t lo = e.windows.empty() ? end - kMaxReach - kTrapRows : frontier_start(e.windows.back().c, 0);
         for (Part& p : e.parts) p.lo = std::max(p.lo, lo);
         e.parts.erase(std::remove_if(e.parts.begin(), e.parts.end(), [](const Part& p) { return p.lo >= p.hi; }), e.parts.end());
+        if (has_early) {
+            e.windows.push_back(std::move(early_win));
+        }
     }
     bool evict_oldest(int32_t keep) {
         size_t victim = slots_.size();
@@ -566,6 +606,7 @@ private:
     std::shared_ptr<Arena> arena_;  // a piece may outlive the store in a running resume
     int32_t step_ = kDefaultStep;
     int32_t world_ = 0;
+    int32_t early_pos_ = 0;
     uint64_t tick_ = 0;
     uint64_t evictions_ = 0;
 };

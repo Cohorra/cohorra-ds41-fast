@@ -167,6 +167,7 @@ public:
         close();
         rank_ = rank;
         world_size_ = world_size;
+        commit_pool_ = ds41::explicit_opt_in("DS41_ENGRAM_COMMIT_POOL");
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         cluster_ = cluster;
         slot_history_ = slot_history;
@@ -262,7 +263,16 @@ public:
                                         v2_hdr, static_cast<uint32_t>(lid), static_cast<uint32_t>(rank),
                                         static_cast<uint32_t>(world_size), rdr->file_size());
                                 if (!detected_v2 || v2_hdr.total_rows != default_rows[i]) return false;
-                                if (world_size == 3 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) return false;
+                                // A rank sees only its own map. With another one, a row could have two owners or none.
+                                if (world_size > 1 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) {
+                                    std::fprintf(stderr,
+                                        "[ds41_engine] rank=%d FATAL: balanced Engram table %s does not give head h to rank h %% %d. Make the tables of "
+                                        "all ranks again: python3 pack/export_aux_tables_1214.py --model-dir <model> --world-size %d --out-dir <pack> "
+                                        "--split-engram, then python3 scripts/rebalance_engram_shards.py --input-dir <pack> --in-place --world-size %d "
+                                        "--verify\n",
+                                        rank, cand_path.c_str(), world_size, world_size, world_size);
+                                    return false;
+                                }
                             }
                         } else {
                             return false;
@@ -292,14 +302,24 @@ public:
                         continue;
                     }
 
-                    const uint64_t file_pages = rdr->file_size() / ds41::engram::kPageBytes;
-                    const uint64_t max_local_rows = file_pages * ds41::engram::kRowsPerPackedPage;
-                    if (max_local_rows > 0) {
+                    if (rdr->file_size() >= ds41::engram::kPageBytes) {
                         uint64_t tot = default_rows[i];
                         uint64_t part = (tot + static_cast<uint64_t>(world_size) - 1u) / static_cast<uint64_t>(world_size);
                         uint64_t start_r = std::min(static_cast<uint64_t>(rank) * part, tot);
                         uint64_t end_r = std::min(static_cast<uint64_t>(rank + 1) * part, tot);
-                        if (max_local_rows < end_r - start_r) return false;
+                        // The file has no header. Only its size tells a part of two from a part of four, and the wrong one
+                        // has other rows at the same offsets. Every release has written this size, the last page padded.
+                        const uint64_t want_bytes = (end_r - start_r + ds41::engram::kRowsPerPackedPage - 1u) /
+                            ds41::engram::kRowsPerPackedPage * ds41::engram::kPageBytes;
+                        if (rdr->file_size() != want_bytes) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%d FATAL: Engram table %s has %llu bytes, rank %d of %d nodes needs %llu. It was made for another "
+                                "number of nodes or is incomplete. Make it again: python3 pack/export_aux_tables_1214.py --model-dir <model> "
+                                "--world-size %d --out-dir <pack> --split-engram\n",
+                                rank, cand_path.c_str(), static_cast<unsigned long long>(rdr->file_size()), rank, world_size,
+                                static_cast<unsigned long long>(want_bytes), world_size);
+                            return false;
+                        }
                         ls.reader = std::move(rdr);
                         ls.is_packed4k = true;
                         ls.is_balanced_v2 = false;
@@ -492,16 +512,18 @@ public:
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
+            hcfg.tinylfu_admission = ds41::engram::engram_tinylfu_enabled_from_env();
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
+            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, tinylfu=%d, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
             rank_, cache_enabled_ ? cache_mb : 0u, cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
             cache_enabled_ ? hot_cache_.tier2().capacity() : 0u,
             cache_enabled_ ? hot_cache_.tier2().num_shards() : 0u,
+            (cache_enabled_ && hot_cache_.tier2().tinylfu_enabled()) ? 1 : 0,
             prefetch_enabled_ ? 1 : 0,
             draft_pf_enabled_ ? 1 : 0,
             draft_pf_l14_c1_ ? 1 : 0,
@@ -546,7 +568,7 @@ public:
         const uint8_t sparse_a2a = (pf != 0u && sparse_a2a_enabled_) ? 1u : 0u;
         const uint8_t async_roce = (pf != 0u && async_roce_enabled_) ? 1u : 0u;
         const uint8_t dec_compact =
-            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_ && !parse_fuse_decode_allowed()) ? 1u : 0u;
+            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_) ? 1u : 0u; // also with fusion, which ends at 96 rows
         const uint32_t compact_max_m =
             (dec_compact != 0u) ? static_cast<uint32_t>(ds41::engram_dpf::kCompactRoceMaxM) : 0u;
         h = fnv1a_update(h, &act, sizeof(act));
@@ -1606,9 +1628,7 @@ private:
         std::vector<ds41::engram::EngramLookup> cache_lookups;
         ds41::engram::ResolveBatchResult cache_res;
         std::vector<ds41::engram::EngramMiss> unique_admit_misses;
-        std::vector<uint64_t> seen_gid_keys;
-        std::vector<uint32_t> seen_gid_gen;
-        uint32_t seen_gid_epoch = 0u;
+        ds41::engram::EngramHotCache::CommitLanes commit_lanes;
         ds41::engram::EngramCoalescingPlan coalesce_plan;
         bool allow_read_rings = false; // set per job: only a first chunk's L1 read is exposed
         std::array<std::vector<uint8_t>, 4> sparse_tx{};
@@ -1753,48 +1773,32 @@ private:
     // Pass 13B: Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
     // Replaces per-chunk `std::unordered_set<uint64_t>` (~49K malloc/free on 8K prefill) and can be
     // invoked off L1's critical path after `pf_layer_[li].ready = true`!
-    void commit_scratch_misses_to_cache(LayerScratch& sc) {
+    // The chunk has its rows already, so without memory for this they are just not cached. The threads that call it have no handler.
+    // `pool`: DS41_ENGRAM_COMMIT_POOL (opt-in, default 0), the idle workers of this layer help with a large batch.
+    void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) noexcept {
+        try {
+            commit_scratch_misses(sc, pool);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ds41_engram] rank=%d %zu rows are not cached: %s\n", rank_, sc.cache_res.misses.size(), e.what());
+        }
+    }
+    void commit_scratch_misses(LayerScratch& sc, HostWorkerPool* pool = nullptr) {
         if (!cache_enabled_ || sc.cache_res.misses.empty()) return;
-        const size_t n_misses = sc.cache_res.misses.size();
-        if (n_misses <= 64u) {
-            hot_cache_.commit_misses(sc.cache_res.misses);
+        const auto& misses = sc.cache_res.misses;
+        if (misses.size() <= 64u) {
+            hot_cache_.commit_misses(misses);
             return;
         }
-        size_t cap = 256u;
-        const size_t min_cap = n_misses * 2u;
-        while (cap < min_cap && cap <= (std::numeric_limits<size_t>::max() >> 1u)) {
-            cap <<= 1u;
+        if (commit_pool_ && pool && misses.size() >= kCommitPoolMinRows &&
+            hot_cache_.commit_misses_lanes(misses, sc.commit_lanes,
+                                           [pool](size_t n, size_t min, auto&& fn) { pool->parallel_for(n, min, fn); })) {
+            return;
         }
-        if (sc.seen_gid_keys.size() < cap) {
-            sc.seen_gid_keys.assign(cap, 0u);
-            sc.seen_gid_gen.assign(cap, 0u);
-            sc.seen_gid_epoch = 0u;
-        }
-        const size_t mask = sc.seen_gid_keys.size() - 1u;
-        if (++sc.seen_gid_epoch == 0u) {
-            std::fill(sc.seen_gid_gen.begin(), sc.seen_gid_gen.end(), 0u);
-            sc.seen_gid_epoch = 1u;
-        }
-        const uint32_t epoch = sc.seen_gid_epoch;
+        sc.commit_lanes.seen.begin(misses.size());
         sc.unique_admit_misses.clear();
-        sc.unique_admit_misses.reserve(n_misses);
-        for (const auto& m : sc.cache_res.misses) {
-            const uint64_t gid = m.key.ngram_hash;
-            size_t slot = static_cast<size_t>(ds41::engram::detail::splitmix64(gid)) & mask;
-            bool dup = false;
-            for (;;) {
-                if (sc.seen_gid_gen[slot] != epoch) {
-                    sc.seen_gid_gen[slot] = epoch;
-                    sc.seen_gid_keys[slot] = gid;
-                    break;
-                }
-                if (sc.seen_gid_keys[slot] == gid) {
-                    dup = true;
-                    break;
-                }
-                slot = (slot + 1u) & mask;
-            }
-            if (!dup) {
+        sc.unique_admit_misses.reserve(misses.size());
+        for (const auto& m : misses) {
+            if (sc.commit_lanes.seen.first(m.key.ngram_hash)) {
                 sc.unique_admit_misses.push_back(m);
             }
         }
@@ -2775,8 +2779,14 @@ private:
         pf_c1_gen_[0] = 0u;
         pf_c1_gen_[1] = 0u;
         pf_gen_.reset();
-        for (int li = 0; li < 2; ++li) {
-            pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+        try {
+            for (int li = 0; li < 2; ++li) {
+                pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+            }
+        } catch (...) { // the first one may run already, and a thread nobody joins ends the process
+            pf_thread_started_ = true;
+            stop_prefetch_thread();
+            throw;
         }
         pf_thread_started_ = true;
     }
@@ -3623,8 +3633,8 @@ private:
 
                 if (c0_held_commit || c1_need_commit) {
                     if (!pf_cancel_.load(std::memory_order_acquire)) {
-                        if (c0_held_commit) commit_scratch_misses_to_cache(pf_scratch_[li]);
-                        if (c1_need_commit) commit_scratch_misses_to_cache(pf_c1_scratch_[li]);
+                        if (c0_held_commit) commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
+                        if (c1_need_commit) commit_scratch_misses_to_cache(pf_c1_scratch_[li], &pool_for(li));
                     }
                     {
                         std::lock_guard<std::mutex> lk(pf_mu_);
@@ -3754,7 +3764,7 @@ private:
                             // Not after the wait below: a decode step ends that wait and would then wait for the commit.
                             if (ok && cur_commit_early && defer_commit && !cur_rows_ready &&
                                 !pf_cancel_.load(std::memory_order_acquire)) {
-                                commit_scratch_misses_to_cache(pf_scratch_[li]);
+                                commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                                 committed = true;
                             }
                             // Pass 22A + Streamed Paired-32K deterministic RoCE order:
@@ -3916,7 +3926,7 @@ private:
             // strictly protects `pf_scratch_[li]` from reuse on the next batch.
             if (need_deferred_commit) {
                 if (!pf_cancel_.load(std::memory_order_acquire)) {
-                    commit_scratch_misses_to_cache(pf_scratch_[li]);
+                    commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                 }
                 {
                     std::lock_guard<std::mutex> lk(pf_mu_);
@@ -4581,6 +4591,8 @@ private:
     std::array<LayerStore, 2> layers_{};
     ds41::engram::EngramApstKeepalive apst_keepalive_;
     const bool stall_log_ = ds41::explicit_opt_in("DS41_ENGRAM_STALL_LOG");
+    static constexpr size_t kCommitPoolMinRows = 16384u; // ~4 ms on 1 thread; below it chat steps stay single-threaded
+    bool commit_pool_ = false; // DS41_ENGRAM_COMMIT_POOL (opt-in, default 0)
     ds41::engram_stall::Recorder stall_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
     ds41::engram::EngramHotCache hot_cache_;

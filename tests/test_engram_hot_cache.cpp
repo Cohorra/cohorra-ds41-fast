@@ -10,16 +10,42 @@
 // ============================================================================
 
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_host_worker_pool.hpp"
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <string>
+#include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__has_feature)
+#define DS41_HAS_SAN (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define DS41_HAS_SAN 1
+#else
+#define DS41_HAS_SAN 0
+#endif
+
+#if !DS41_HAS_SAN
+// The n-th allocation of at least 32 KiB from now on fails, -1: none.
+std::atomic<long> g_fail_large_alloc{-1};
+void* operator new(std::size_t n) {
+    if (n >= 32768u && g_fail_large_alloc.load() >= 0 && g_fail_large_alloc.fetch_sub(1) == 0) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -866,6 +892,409 @@ void test_4gib_capacity_math_and_meminfo_clamp() {
         cap_8g, static_cast<double>(req_8g) / (1024.0 * 1024.0));
 }
 
+// ============================================================================
+// Test 8: TinyLFU Opt-In Default, Policy Rejection Contract, and Scan Resistance
+// ============================================================================
+void test_tinylfu_scan_resistance() {
+    using namespace ds41::engram;
+
+    // 0. Env default must be OFF (opt-in) and accept explicit 0/1 overrides.
+    ::unsetenv("DS41_ENGRAM_TINYLFU");
+    CHECK(!engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU must default OFF (opt-in)");
+    ::setenv("DS41_ENGRAM_TINYLFU", "1", 1);
+    CHECK(engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU=1 must enable TinyLFU");
+    ::setenv("DS41_ENGRAM_TINYLFU", "0", 1);
+    CHECK(!engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU=0 must disable TinyLFU");
+    ::unsetenv("DS41_ENGRAM_TINYLFU");
+
+    // 1. Direct SessionEngramReplayCache::insert() policy-rejection contract.
+    {
+        SessionEngramReplayCache small;
+        CHECK(small.init(kPhysicalRowBytes, 64u * 1024u, true, 4u, true), "init tiny TinyLFU shard");
+        CHECK(small.tinylfu_enabled(), "small TinyLFU must be enabled");
+        CHECK(small.memory_bytes() <= 64u * 1024u, "small TinyLFU must stay inside budget");
+
+        std::vector<uint8_t> row(kPhysicalRowBytes);
+        std::vector<uint8_t> out(kPhysicalRowBytes);
+        for (uint64_t i = 0u; i < 4u; ++i) {
+            const EngramKey k{1u, 0u, 1u, i + 1u};
+            fill_deterministic_row(i + 1u, row.data(), kPhysicalRowBytes);
+            bool ev = false, rej = false;
+            CHECK(small.insert(k, row.data(), kPhysicalRowBytes, &ev, &rej), "fill initial slot");
+            CHECK(!ev && !rej, "initial fill must neither evict nor reject");
+            for (int r = 0; r < 8; ++r) {
+                CHECK(small.lookup(k, out.data(), kPhysicalRowBytes), "warm hot entry");
+            }
+        }
+
+        // Insert a cold unseen key: insert() must return false, set rejected_out=true,
+        // leave evicted_out=false, and leave caller's row buffer untouched.
+        const EngramKey cold_k{1u, 0u, 1u, 99999u};
+        fill_deterministic_row(99999u, row.data(), kPhysicalRowBytes);
+        std::vector<uint8_t> cold_expected = row;
+        bool ev = true, rej = false;
+        const bool admitted = small.insert(cold_k, row.data(), kPhysicalRowBytes, &ev, &rej);
+        CHECK(!admitted, "cold key insert must return false on TinyLFU policy rejection");
+        CHECK(!ev, "rejected insert must set evicted_out=false");
+        CHECK(rej, "rejected insert must set rejected_out=true");
+        CHECK(small.admission_rejection_count() == 1u, "rejection counter must increment");
+        CHECK(std::memcmp(row.data(), cold_expected.data(), kPhysicalRowBytes) == 0,
+              "rejected insert must leave caller buffer untouched");
+        CHECK(!small.contains(cold_k), "rejected key must not reside in cache");
+        for (uint64_t i = 0u; i < 4u; ++i) {
+            CHECK(small.contains(EngramKey{1u, 0u, 1u, i + 1u}), "hot victims must survive rejection");
+        }
+    }
+
+    // 2. Full 16-shard scan resistance & strict memory cap under 10x cold scan.
+    constexpr size_t kBudget = 512u * 1024u; // ~1,500 rows across 16 shards
+    HotCacheConfig lru_cfg{};
+    lru_cfg.entry_bytes           = kPhysicalRowBytes;
+    lru_cfg.tier1_budget_bytes    = 0u;
+    lru_cfg.tier2_budget_bytes    = kBudget;
+    lru_cfg.combined_budget_bytes = kBudget;
+    lru_cfg.verify_integrity      = false;
+    lru_cfg.tinylfu_admission     = false;
+
+    HotCacheConfig lfu_cfg = lru_cfg;
+    lfu_cfg.tinylfu_admission = true;
+
+    EngramHotCache lru_cache;
+    EngramHotCache lfu_cache;
+    CHECK(lru_cache.init(lru_cfg), "init pure LRU cache");
+    CHECK(lfu_cache.init(lfu_cfg), "init TinyLFU cache");
+    CHECK(!lru_cache.tier2().tinylfu_enabled(), "pure LRU must report tinylfu_enabled()==false");
+    CHECK(lfu_cache.tier2().tinylfu_enabled(), "TinyLFU must be enabled");
+    CHECK(lfu_cache.tier2_memory_bytes() <= kBudget, "TinyLFU total RAM (incl. sketch) must fit inside budget");
+    CHECK(lfu_cache.total_memory_bytes() <= kBudget, "TinyLFU combined RAM must fit inside budget");
+
+    auto make_key = [](uint64_t gid) -> EngramKey {
+        return EngramKey{static_cast<uint16_t>((gid & 1u) ? 14u : 1u), 0u, 1u, gid};
+    };
+
+    constexpr uint64_t kHotCount = 400u;
+    std::vector<uint8_t> hot_payloads(kHotCount * kPhysicalRowBytes);
+    for (uint64_t i = 0u; i < kHotCount; ++i) {
+        fill_deterministic_row(i + 1000u, hot_payloads.data() + i * kPhysicalRowBytes, kPhysicalRowBytes);
+    }
+
+    auto resolve_and_commit = [&](EngramHotCache& c, const std::vector<uint64_t>& gids, std::vector<uint8_t>& out_buf) -> uint32_t {
+        const uint32_t n = static_cast<uint32_t>(gids.size());
+        out_buf.assign(static_cast<size_t>(n) * kPhysicalRowBytes, 0u);
+        std::vector<EngramLookup> lks(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            lks[i].key = make_key(gids[i]);
+            lks[i].dst_buf = out_buf.data() + static_cast<size_t>(i) * kPhysicalRowBytes;
+            lks[i].byte_len = static_cast<uint32_t>(kPhysicalRowBytes);
+        }
+        ResolveBatchResult res;
+        bool ok = false;
+        if (n >= 1024u) {
+            ok = c.resolve_batch_parallel(lks.data(), n, res, [](size_t cnt, size_t, auto&& fn) { fn(0u, cnt); });
+        } else {
+            ok = c.resolve_batch(lks.data(), n, res);
+        }
+        if (!ok) return 0u;
+        for (const auto& m : res.misses) {
+            fill_deterministic_row(m.key.ngram_hash + 1000u, static_cast<uint8_t*>(m.dst_buf), kPhysicalRowBytes);
+        }
+        c.commit_misses(res.misses);
+        return res.tier2_hits;
+    };
+
+    std::vector<uint64_t> hot_gids(kHotCount);
+    for (uint64_t i = 0u; i < kHotCount; ++i) hot_gids[i] = i;
+    std::vector<uint8_t> tmp_buf;
+    for (int rep = 0; rep < 10; ++rep) {
+        (void)resolve_and_commit(lru_cache, hot_gids, tmp_buf);
+        (void)resolve_and_commit(lfu_cache, hot_gids, tmp_buf);
+    }
+
+    for (uint64_t base = 10000u; base < 22000u; base += 2000u) {
+        std::vector<uint64_t> scan_gids(2000u);
+        for (size_t i = 0u; i < 2000u; ++i) scan_gids[i] = base + i;
+        (void)resolve_and_commit(lru_cache, scan_gids, tmp_buf);
+        (void)resolve_and_commit(lfu_cache, scan_gids, tmp_buf);
+    }
+
+    std::vector<uint8_t> lru_out, lfu_out;
+    const uint32_t lru_hits = resolve_and_commit(lru_cache, hot_gids, lru_out);
+    const uint32_t lfu_hits = resolve_and_commit(lfu_cache, hot_gids, lfu_out);
+    CHECK(std::memcmp(lfu_out.data(), hot_payloads.data(), hot_payloads.size()) == 0,
+          "TinyLFU output must be 0-ULP byte-identical to cold reference");
+    CHECK(std::memcmp(lru_out.data(), hot_payloads.data(), hot_payloads.size()) == 0,
+          "LRU output must be 0-ULP byte-identical to cold reference");
+    CHECK(lru_hits < 40u, "pure LRU must be flushed by 10x cold scan");
+    CHECK(lfu_hits >= 360u, "TinyLFU must retain >=90% of hot working set across 10x cold scan");
+    CHECK(lfu_cache.tier2().admission_rejection_count() > 0u, "TinyLFU must record scan rejections");
+    CHECK(lfu_cache.stats().tier2_admission_rejections == lfu_cache.tier2().admission_rejection_count(),
+          "TinyLFU rejection stats must match shard totals");
+
+    // 3. Newly hot keys (repeatedly probed >12x) must gain admission cleanly (no livelock).
+    std::vector<uint64_t> rising_gids(32u);
+    for (size_t i = 0u; i < rising_gids.size(); ++i) rising_gids[i] = 900000u + i;
+    uint32_t rising_hits = 0u;
+    for (int rep = 0; rep < 20; ++rep) {
+        rising_hits = resolve_and_commit(lfu_cache, rising_gids, tmp_buf);
+    }
+    CHECK(rising_hits == rising_gids.size(), "frequently accessed new keys must gain TinyLFU admission");
+
+    std::printf(
+        "[PASS] test_tinylfu_scan_resistance (hot retained: LRU=%u/%llu vs TinyLFU=%u/%llu, rejects=%llu, mem=%.1fKiB<=512KiB)\n",
+        lru_hits, static_cast<unsigned long long>(kHotCount),
+        lfu_hits, static_cast<unsigned long long>(kHotCount),
+        static_cast<unsigned long long>(lfu_cache.tier2().admission_rejection_count()),
+        static_cast<double>(lfu_cache.tier2_memory_bytes()) / 1024.0);
+}
+
+// ============================================================================
+// Test 9: DS41_ENGRAM_COMMIT_POOL (`09b33d61` + `d810a19d`) — SeenRows &
+//         multi-threaded shard-lane commits (bit-exact & OOM-safe)
+// ============================================================================
+struct LaneBatch {
+    std::vector<uint8_t>                bytes;
+    std::vector<ds41::engram::EngramMiss> misses;
+};
+
+ds41::engram::EngramKey lane_key(uint16_t layer, uint64_t id) {
+    return ds41::engram::EngramKey{layer, 0u, 1u, id};
+}
+
+LaneBatch make_lane_batch(uint16_t layer, uint64_t seed, size_t n, uint64_t ids) {
+    using namespace ds41::engram;
+    LaneBatch b;
+    DetRng rng(seed);
+    b.bytes.resize(n * kPhysicalRowBytes);
+    b.misses.resize(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t id = rng.next_u64() % ids;
+        uint8_t* const p  = b.bytes.data() + i * kPhysicalRowBytes;
+        fill_deterministic_row(id, p, kPhysicalRowBytes);
+        b.misses[i].key      = lane_key(layer, id);
+        b.misses[i].dst_buf  = (i % 97u == 5u) ? nullptr : p;
+        b.misses[i].byte_len = static_cast<uint32_t>(kPhysicalRowBytes);
+    }
+    return b;
+}
+
+ds41::engram::HotCacheConfig lane_cache_config(size_t budget) {
+    ds41::engram::HotCacheConfig cfg{};
+    cfg.tier1_budget_bytes    = 0u;
+    cfg.tier2_budget_bytes    = budget;
+    cfg.combined_budget_bytes = budget;
+    cfg.verify_integrity      = false;
+    cfg.tinylfu_admission     = true;
+    return cfg;
+}
+
+std::vector<uint8_t> lane_cache_content(ds41::engram::EngramHotCache& c, uint16_t layer, uint64_t ids, bool& exact) {
+    using namespace ds41::engram;
+    std::vector<uint8_t> has(ids), row(kPhysicalRowBytes), want(kPhysicalRowBytes);
+    for (uint64_t id = 0u; id < ids; ++id) {
+        EngramLookup l{lane_key(layer, id), 0u, row.data(), static_cast<uint32_t>(kPhysicalRowBytes), 0u};
+        ResolveBatchResult r;
+        if (!c.resolve_batch(&l, 1u, r)) exact = false;
+        has[id] = r.misses.empty() ? 1u : 0u;
+        if (has[id]) {
+            fill_deterministic_row(id, want.data(), kPhysicalRowBytes);
+            exact = exact && (row == want);
+        }
+    }
+    return has;
+}
+
+void test_seen_rows() {
+    using namespace ds41::engram;
+    SeenRows seen;
+    DetRng rng(7u);
+    bool ok = true;
+    for (const size_t n : {size_t{1u}, size_t{100u}, size_t{5000u}, size_t{300u}}) {
+        for (const size_t lanes : {size_t{1u}, size_t{8u}}) {
+            seen.begin(n);
+            std::unordered_set<uint64_t> want;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint64_t id = rng.next_u64() % (n * 2u / 3u + 1u);
+                const bool first = want.insert(id).second;
+                ok = ok && (seen.first(id, static_cast<size_t>(id) & (lanes - 1u), lanes) == first);
+            }
+        }
+    }
+    CHECK(ok, "SeenRows says true once per row and batch");
+    seen.begin(1u); // 256 places, 32 per lane: a full lane returns true without hanging
+    size_t yes = 0u;
+    for (uint64_t id = 0u; id < 100u; ++id) yes += seen.first(id, 3u, 8u) ? 1u : 0u;
+    CHECK(yes == 100u && !seen.first(0u, 3u, 8u) && seen.first(1000u, 4u, 8u), "a full lane of SeenRows");
+    std::printf("[PASS] test_seen_rows\n");
+}
+
+void test_commit_lanes_same_for_any_threads() {
+    using namespace ds41::engram;
+    ds41::HostWorkerPool eight(8), three(3);
+    const auto in_order = [](size_t n, size_t, auto&& fn) { fn(size_t{0}, n); };
+    const auto reversed = [](size_t n, size_t, auto&& fn) { for (size_t i = n; i-- > 0u;) fn(i, i + 1u); };
+    const auto by_eight = [&](size_t n, size_t min, auto&& fn) { eight.parallel_for(n, min, fn); };
+    const auto by_three = [&](size_t n, size_t min, auto&& fn) { three.parallel_for(n, min, fn); };
+    constexpr size_t kCaches = 4u;
+    for (const size_t budget : {size_t{4} << 20, size_t{64} << 20}) {
+        std::array<EngramHotCache, kCaches>              caches;
+        std::array<EngramHotCache::CommitLanes, kCaches> lanes;
+        for (auto& c : caches) CHECK(c.init(lane_cache_config(budget)), "init lane cache");
+        constexpr uint64_t kIds = 30000u;
+        for (uint64_t round = 0u; round < 4u; ++round) {
+            const LaneBatch b = make_lane_batch(14u, 100u + round, 12000u, round % 2u ? kIds / 6u : kIds);
+            CHECK(caches[0].commit_misses_lanes(b.misses, lanes[0], in_order) &&
+                  caches[1].commit_misses_lanes(b.misses, lanes[1], reversed) &&
+                  caches[2].commit_misses_lanes(b.misses, lanes[2], by_eight) &&
+                  caches[3].commit_misses_lanes(b.misses, lanes[3], by_three), "lanes");
+            std::array<std::vector<uint8_t>, kCaches> has;
+            bool exact = true;
+            for (size_t i = 0u; i < kCaches; ++i) has[i] = lane_cache_content(caches[i], 14u, kIds, exact);
+            CHECK(exact, "every row has its own bytes");
+            CHECK(has[1] == has[0] && has[2] == has[0] && has[3] == has[0],
+                  "identical rows for any number of threads in any order");
+        }
+        const auto want = caches[0].stats();
+        for (const auto& c : caches) {
+            const auto s = c.stats();
+            CHECK(s.tier2_inserts == want.tier2_inserts &&
+                  s.tier2_evictions == want.tier2_evictions &&
+                  s.tier2_admission_rejections == want.tier2_admission_rejections, "identical counters");
+        }
+    }
+    std::printf("[PASS] test_commit_lanes_same_for_any_threads\n");
+}
+
+#if !DS41_HAS_SAN
+void test_commit_lanes_without_memory() {
+    using namespace ds41::engram;
+    const auto in_order = [](size_t n, size_t, auto&& fn) { fn(size_t{0}, n); };
+    constexpr uint64_t kIds = 60000u;
+    const LaneBatch small = make_lane_batch(14u, 1u, 3000u, kIds);
+    const LaneBatch large = make_lane_batch(14u, 2u, 80000u, kIds);
+    int failed = 0;
+    for (long k = 0; k < 40; ++k) {
+        EngramHotCache cache, same;
+        EngramHotCache::CommitLanes lanes, fresh;
+        CHECK(cache.init(lane_cache_config(size_t{4} << 20)) && same.init(lane_cache_config(size_t{4} << 20)), "init");
+        CHECK(cache.commit_misses_lanes(small.misses, lanes, in_order) &&
+              same.commit_misses_lanes(small.misses, fresh, in_order), "small batch");
+        bool thrown = false;
+        g_fail_large_alloc = k;
+        try {
+            (void)cache.commit_misses_lanes(large.misses, lanes, in_order);
+        } catch (const std::bad_alloc&) {
+            thrown = true;
+        }
+        g_fail_large_alloc = -1;
+        if (!thrown) break;
+        ++failed;
+        bool exact = true;
+        CHECK(lane_cache_content(cache, 14u, kIds, exact) == lane_cache_content(same, 14u, kIds, exact) && exact,
+              "the cache is as before");
+        CHECK(cache.commit_misses_lanes(large.misses, lanes, in_order) &&
+              same.commit_misses_lanes(large.misses, fresh, in_order), "large batch");
+        CHECK(lane_cache_content(cache, 14u, kIds, exact) == lane_cache_content(same, 14u, kIds, exact) && exact,
+              "the lists still work");
+    }
+    CHECK(failed == 10, "two arrays of SeenRows and eight lane lists were tried");
+    std::printf("[PASS] test_commit_lanes_without_memory (%d allocations failed)\n", failed);
+}
+#endif
+
+void test_commit_lanes_beside_lookups() {
+    using namespace ds41::engram;
+    EngramHotCache cache;
+    CHECK(cache.init(lane_cache_config(size_t{8} << 20)), "init");
+    constexpr uint64_t kIds = 20000u;
+    std::atomic<bool>     stop{false}, exact{true};
+    std::atomic<uint64_t> hits{0u};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 3; ++t) {
+        threads.emplace_back([&, t] {
+            DetRng rng(900u + static_cast<uint64_t>(t));
+            std::vector<uint8_t> rows(64u * kPhysicalRowBytes), want(kPhysicalRowBytes);
+            std::vector<EngramLookup> q(64u);
+            ResolveBatchResult r;
+            while (!stop.load(std::memory_order_relaxed)) {
+                std::vector<uint8_t> miss(64u, 0u);
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    q[i] = {lane_key((rng.next_u64() & 1u) ? 1u : 14u, rng.next_u64() % kIds), 0u,
+                            rows.data() + i * kPhysicalRowBytes, static_cast<uint32_t>(kPhysicalRowBytes), i};
+                }
+                if (!cache.resolve_batch(q.data(), 64u, r)) exact.store(false, std::memory_order_relaxed);
+                for (const auto& m : r.misses) miss[m.lookup_index] = 1u;
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    if (!miss[i]) {
+                        fill_deterministic_row(q[i].key.ngram_hash, want.data(), kPhysicalRowBytes);
+                        if (std::memcmp(want.data(), q[i].dst_buf, kPhysicalRowBytes) != 0) {
+                            exact.store(false, std::memory_order_relaxed);
+                        }
+                        hits.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    std::vector<std::thread> layers;
+    for (const uint16_t layer : {uint16_t{1}, uint16_t{14}}) {
+        layers.emplace_back([&, layer] {
+            ds41::HostWorkerPool pool(8);
+            EngramHotCache::CommitLanes lanes;
+            for (uint64_t round = 0u; round < 8u; ++round) {
+                const LaneBatch b = make_lane_batch(layer, 50u * layer + round, 12000u, kIds);
+                if (!cache.commit_misses_lanes(b.misses, lanes,
+                                               [&](size_t n, size_t min, auto&& fn) { pool.parallel_for(n, min, fn); })) {
+                    exact.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& t : layers) t.join();
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : threads) t.join();
+    CHECK(exact.load() && hits.load() > 0u, "look-ups beside parallel commit of both layers get exact rows");
+    std::printf("[PASS] test_commit_lanes_beside_lookups (%llu hits)\n",
+                static_cast<unsigned long long>(hits.load()));
+}
+
+void test_commit_lanes_distinct_layer_table_same_ngram() {
+    using namespace ds41::engram;
+    EngramHotCache cache;
+    CHECK(cache.init(lane_cache_config(size_t{4} << 20)), "init");
+    constexpr uint64_t kSharedNgram = 0x123456789ABCDEF0ULL;
+    std::vector<uint8_t> row_a(kPhysicalRowBytes, 0xAAu);
+    std::vector<uint8_t> row_b(kPhysicalRowBytes, 0xBBu);
+    EngramKey k_a{1u, 0u, 1u, kSharedNgram};
+    // Find a (layer_id, table_id) pair with the same ngram_hash whose shard_index lands on the same commit lane.
+    const size_t lane_a = (hash_engram_key(k_a) & 63u) & (EngramHotCache::kCommitLanes - 1u);
+    EngramKey k_b{14u, 0u, 1u, kSharedNgram};
+    for (uint16_t tid = 0u; tid < 64u; ++tid) {
+        EngramKey cand{14u, tid, 1u, kSharedNgram};
+        if (((hash_engram_key(cand) & 63u) & (EngramHotCache::kCommitLanes - 1u)) == lane_a) {
+            k_b = cand;
+            break;
+        }
+    }
+    CHECK(((hash_engram_key(k_b) & 63u) & (EngramHotCache::kCommitLanes - 1u)) == lane_a, "same lane found");
+    std::vector<EngramMiss> misses = {
+        {0u, k_a, 0u, row_a.data(), static_cast<uint32_t>(kPhysicalRowBytes), false},
+        {1u, k_b, 0u, row_b.data(), static_cast<uint32_t>(kPhysicalRowBytes), false},
+    };
+    EngramHotCache::CommitLanes lanes;
+    const auto in_order = [](size_t n, size_t, auto&& fn) { fn(size_t{0}, n); };
+    CHECK(cache.commit_misses_lanes(misses, lanes, in_order), "commit_misses_lanes");
+    std::vector<uint8_t> out_a(kPhysicalRowBytes, 0u), out_b(kPhysicalRowBytes, 0u);
+    EngramLookup q[2] = {
+        {k_a, 0u, out_a.data(), static_cast<uint32_t>(kPhysicalRowBytes), 0u},
+        {k_b, 0u, out_b.data(), static_cast<uint32_t>(kPhysicalRowBytes), 1u},
+    };
+    ResolveBatchResult r;
+    CHECK(cache.resolve_batch(q, 2u, r), "resolve_batch");
+    CHECK(r.misses.empty(), "both (layer, table) keys with identical ngram_hash must be admitted");
+    CHECK(out_a == row_a && out_b == row_b, "exact payload preserved for both keys");
+    std::printf("[PASS] test_commit_lanes_distinct_layer_table_same_ngram\n");
+}
+
 } // namespace
 
 int main() {
@@ -876,6 +1305,14 @@ int main() {
     test_memory_budget_hard_cap_and_lru_eviction();
     test_corrupted_tag_rejection_and_recovery();
     test_4gib_capacity_math_and_meminfo_clamp();
+    test_tinylfu_scan_resistance();
+    test_seen_rows();
+    test_commit_lanes_same_for_any_threads();
+#if !DS41_HAS_SAN
+    test_commit_lanes_without_memory();
+#endif
+    test_commit_lanes_beside_lookups();
+    test_commit_lanes_distinct_layer_table_same_ngram();
 
     if (g_failures == 0) {
         std::printf("ALL ENGRAM HOT CACHE TESTS PASSED (0 failures)\n");

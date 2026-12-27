@@ -368,7 +368,7 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
         }
     }
 
-    extern __shared__ __align__(128) uint8_t sm_raw[];
+    extern __shared__ __align__(1024) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<SmemMoeW1W3Tma64x96*>(sm_raw);
     if (tid == 0) {
         ds41::prefill_tma::tma_mbar_init(&sm.mbar[0], 1u);
@@ -781,7 +781,7 @@ void rt_prefill_moe_w2_tma_128_kernel(
     const uint64_t ef = ds41::prefill_tma::tma_evict_first_pol();
     const uint64_t el = ds41::prefill_tma::tma_evict_last_pol();
 
-    extern __shared__ __align__(128) uint8_t dyn_sm[];
+    extern __shared__ __align__(1024) uint8_t dyn_sm[];
     auto& sm = *reinterpret_cast<SmemMoeW2Tma128*>(dyn_sm);
     if (tid == 0) {
         ds41::prefill_tma::tma_mbar_init(&sm.mbar[0], 1u);

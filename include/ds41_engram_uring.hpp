@@ -20,6 +20,7 @@
 //     PS0 and eliminate 25 ms (~1.3 ms) and 120 ms (~10.4 ms) APST cliffs.
 // ============================================================================
 
+#include "ds41_gb10_affinity.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -280,6 +281,7 @@ inline bool pin_thread_x925(int target_cpu, int sched_fifo_prio = kDefaultX925Sc
     if (::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset) != 0) {
         return false;
     }
+    (void)ds41::gb10::apply_thread_uclamp_min();
     if (sched_fifo_prio > 0) {
         struct sched_param sp{};
         sp.sched_priority = sched_fifo_prio;
@@ -2176,6 +2178,15 @@ private:
     void run_loop() noexcept {
         if (pin_cpu_ >= 0) {
             (void)pin_thread_x925(pin_cpu_, 0);
+        } else {
+#if defined(__linux__)
+            if (std::thread::hardware_concurrency() == 20u) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                for (int c : {0, 1, 2, 3, 4, 10, 11, 12, 13, 14}) CPU_SET(c, &cs);
+                (void)::sched_setaffinity(0, sizeof(cs), &cs);
+            }
+#endif
         }
 
         const uint64_t num_pages =

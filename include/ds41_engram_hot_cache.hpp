@@ -1,5 +1,9 @@
 #pragma once
 
+// Component license note: MIT (upstream ds41-fast / Cohorra), except `TinyLfuSketch`
+// below which is adapted under Apache-2.0 from NVIDIA Flare (see NOTICE and
+// THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt).
+
 // ============================================================================
 // ds41_engram_hot_cache.hpp — Deterministic Sub-500 MB/rank 2-Tier Engram
 //                             Hot-RAM Cache + Previous-Turn Replay Cache
@@ -38,6 +42,9 @@
 #include "ds41_engram_uring.hpp"
 
 #include <algorithm>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -563,6 +570,7 @@ private:
 class SessionEngramReplayCache {
 public:
     SessionEngramReplayCache() = default;
+    ~SessionEngramReplayCache() { arena_.release(); }
 
     static size_t required_bytes_for_capacity(size_t capacity, size_t entry_bytes) noexcept {
         if (capacity == 0u || entry_bytes == 0u) return 0u;
@@ -603,7 +611,7 @@ public:
         return lo;
     }
 
-    static constexpr size_t kMaxShards = 16u;
+    static constexpr size_t kMaxShards = 64u;
 
     // Initialize fixed-capacity flat pool bounded strictly by budget_bytes.
     // Optionally restrict capacity further with max_entries_override (> 0).
@@ -613,12 +621,13 @@ public:
     bool init(size_t entry_bytes,
               size_t budget_bytes,
               bool verify_integrity = true,
-              size_t max_entries_override = 0u) {
+              size_t max_entries_override = 0u,
+              bool tinylfu_admission = false) {
         std::array<std::unique_lock<std::mutex>, kMaxShards> locks;
         for (size_t s = 0u; s < kMaxShards; ++s) {
             locks[s] = std::unique_lock<std::mutex>(shards_[s].mu);
         }
-        return init_locked(entry_bytes, budget_bytes, verify_integrity, max_entries_override);
+        return init_locked(entry_bytes, budget_bytes, verify_integrity, max_entries_override, tinylfu_admission);
     }
 
     void clear() noexcept {
@@ -640,15 +649,20 @@ public:
         return lookup_shard_locked(sh, key, dst_buf, dst_len, corrupted_out);
     }
 
-    // O(1) insert or update. If cache is full, evicts the LRU tail entry.
-    // Returns true if inserted/updated, false if disabled (capacity == 0) or invalid input.
+    // O(1) insert or update. If the shard is full, evicts the LRU tail entry unless
+    // TinyLFU admission rejects a colder incoming key (promoting the hotter tail victim
+    // to MRU). Returns true if inserted/updated; returns false if disabled (capacity == 0),
+    // given invalid input, or rejected by TinyLFU admission policy (in which case
+    // `*rejected_out`, if non-null, is set to true and the caller's fetched buffer is
+    // left untouched).
     bool insert(const EngramKey& key,
                 const void* src_buf,
                 size_t src_len,
-                bool* evicted_out = nullptr) noexcept {
+                bool* evicted_out = nullptr,
+                bool* rejected_out = nullptr) noexcept {
         Shard& sh = shards_[shard_index_for(key)];
         std::lock_guard<std::mutex> lk(sh.mu);
-        return insert_shard_locked(sh, key, src_buf, src_len, evicted_out);
+        return insert_shard_locked(sh, key, src_buf, src_len, evicted_out, rejected_out);
     }
 
     bool contains(const EngramKey& key) const noexcept {
@@ -663,10 +677,10 @@ public:
 
     size_t shard_index_for(const EngramKey& key) const noexcept {
         if (num_shards_ <= 1u) return 0u;
-        // Bit 3 = layer_id & 1u (separates L1=1 -> shards 8..15 vs L14=14 -> shards 0..7)
-        // Bits 2..0 = hash bits -> 8-way intra-layer concurrency!
-        return ((static_cast<size_t>(key.layer_id) & 1u) << 3u) |
-               (static_cast<size_t>(hash_engram_key(key)) & 7u);
+        // Upper bit separates L1 (odd) vs L14 (even); lower bits spread across half-shards.
+        const size_t half = num_shards_ >> 1u;
+        return ((static_cast<size_t>(key.layer_id) & 1u) * half) |
+               (static_cast<size_t>(hash_engram_key(key)) & (half - 1u));
     }
 
     size_t size() const noexcept {
@@ -717,15 +731,21 @@ public:
         return total;
     }
 
-    size_t memory_bytes() const noexcept {
-        size_t total = 0u;
+    uint64_t admission_rejection_count() const noexcept {
+        uint64_t total = 0u;
         for (size_t s = 0u; s < num_shards_; ++s) {
             std::lock_guard<std::mutex> lk(shards_[s].mu);
-            total += shards_[s].nodes.capacity() * sizeof(Node) +
-                     shards_[s].buckets.capacity() * sizeof(uint32_t) +
-                     shards_[s].payloads.capacity();
+            total += shards_[s].admission_rejections;
         }
         return total;
+    }
+
+    bool tinylfu_enabled() const noexcept {
+        return tinylfu_admission_;
+    }
+
+    size_t memory_bytes() const noexcept {
+        return arena_.logical_bytes();
     }
 
     // Diagnostic/test helper: flip a bit in a cached payload to verify integrity rejection.
@@ -756,20 +776,184 @@ private:
     static constexpr uint32_t kInvalidIdx   = std::numeric_limits<uint32_t>::max();
     static constexpr uint32_t kFlagOccupied = 1u;
 
+    template <typename T>
+    struct SlabView {
+        T*     ptr_ = nullptr;
+        size_t len_ = 0u;
+
+        T* data() noexcept { return ptr_; }
+        const T* data() const noexcept { return ptr_; }
+        size_t size() const noexcept { return len_; }
+        size_t capacity() const noexcept { return len_; }
+        bool empty() const noexcept { return len_ == 0u; }
+        T& operator[](size_t i) noexcept { return ptr_[i]; }
+        const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+        T* begin() noexcept { return ptr_; }
+        T* end() noexcept { return ptr_ + len_; }
+        const T* begin() const noexcept { return ptr_; }
+        const T* end() const noexcept { return ptr_ + len_; }
+        void bind(T* p, size_t n) noexcept { ptr_ = p; len_ = n; }
+        void reset() noexcept { ptr_ = nullptr; len_ = 0u; }
+    };
+
+    // Single contiguous 2 MiB-aligned THP arena (MADV_HUGEPAGE on Linux when >= 4 MiB)
+    // eliminating 4 KiB L2 TLB misses across 12 GiB Engram Tier-2 caches.
+    struct HugeArena {
+        uint8_t*             base_          = nullptr;
+        size_t               mapped_bytes_  = 0u;
+        size_t               logical_bytes_ = 0u;
+        bool                 is_mmap_       = false;
+        std::vector<uint8_t> fallback_;
+
+        void release() noexcept {
+#ifdef __linux__
+            if (is_mmap_ && base_ && mapped_bytes_ > 0u) {
+                (void)::munmap(base_, mapped_bytes_);
+            }
+#endif
+            base_          = nullptr;
+            mapped_bytes_  = 0u;
+            logical_bytes_ = 0u;
+            is_mmap_       = false;
+            fallback_.clear();
+            fallback_.shrink_to_fit();
+        }
+
+        bool allocate(size_t bytes) {
+            release();
+            if (bytes == 0u) return true;
+#ifdef __linux__
+            constexpr size_t kHugePage = 2u * 1024u * 1024u;
+            constexpr size_t kPage4k   = 4096u;
+            if (bytes >= 2u * kHugePage) {
+                const size_t map_len = (bytes + kPage4k - 1u) & ~(kPage4k - 1u);
+                const size_t reserve = map_len + kHugePage;
+                void* raw = ::mmap(nullptr, reserve, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (raw != MAP_FAILED) {
+                    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+                    const uintptr_t aligned  = (raw_addr + kHugePage - 1u) & ~(static_cast<uintptr_t>(kHugePage) - 1u);
+                    const size_t head_slack  = static_cast<size_t>(aligned - raw_addr);
+                    const size_t tail_slack  = reserve - head_slack - map_len;
+                    if (head_slack > 0u) (void)::munmap(raw, head_slack);
+                    if (tail_slack > 0u) (void)::munmap(reinterpret_cast<void*>(aligned + map_len), tail_slack);
+#ifdef MADV_HUGEPAGE
+                    (void)::madvise(reinterpret_cast<void*>(aligned), map_len, MADV_HUGEPAGE);
+#endif
+                    // Prefault one byte per 2 MiB stride so contiguous THP hugepages commit cleanly at boot.
+                    auto* p = reinterpret_cast<volatile uint8_t*>(aligned);
+                    for (size_t off = 0u; off < map_len; off += kHugePage) {
+                        p[off] = 0u;
+                    }
+                    base_          = reinterpret_cast<uint8_t*>(aligned);
+                    mapped_bytes_  = map_len;
+                    logical_bytes_ = bytes;
+                    is_mmap_       = true;
+                    return true;
+                }
+            }
+#endif
+            try {
+                fallback_.assign(bytes, uint8_t(0u));
+            } catch (const std::bad_alloc&) {
+                release();
+                return false;
+            }
+            base_          = fallback_.data();
+            mapped_bytes_  = fallback_.size();
+            logical_bytes_ = bytes;
+            is_mmap_       = false;
+            return true;
+        }
+
+        uint8_t* data() noexcept { return base_; }
+        size_t logical_bytes() const noexcept { return logical_bytes_; }
+    };
+
+    // 4-hash Count-Min TinyLFU frequency sketch with saturating uint8_t counters and
+    // periodic halving every `10 * counters.size()` observations.
+    //
+    // Adapted in C++17 from NVIDIA Flare (`helios/src/engram/cache.rs`, `Frequency`),
+    // licensed under the Apache License, Version 2.0 (see THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt).
+    //
+    // Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    // Copyright 2026 Flare community contributors
+    // SPDX-License-Identifier: Apache-2.0
+    //
+    // Modifications: ported to C++17 inside SessionEngramReplayCache::Shard using
+    // ds41::engram::hash_engram_key() hashes, per-shard mutex synchronization,
+    // and hard Tier-2 memory-budget accounting.
+    struct TinyLfuSketch {
+        SlabView<uint8_t> counters;
+        size_t            samples = 0u;
+
+        bool active() const noexcept { return counters.size() >= 16u; }
+        size_t memory_bytes() const noexcept { return counters.capacity(); }
+
+        void reset() noexcept {
+            counters.reset();
+            samples = 0u;
+        }
+
+        void clear() noexcept {
+            if (!counters.empty()) {
+                std::memset(counters.data(), 0, counters.size());
+            }
+            samples = 0u;
+        }
+
+        void bind(uint8_t* ptr, size_t total_bytes) noexcept {
+            counters.bind(ptr, total_bytes);
+            if (ptr && total_bytes > 0u) std::memset(ptr, 0, total_bytes);
+            samples = 0u;
+        }
+
+        inline uint8_t estimate_hash(uint64_t h) const noexcept {
+            if (!active()) return 0u;
+            const size_t width = counters.size() >> 2u;
+            const size_t mask  = width - 1u;
+            uint8_t mn = 255u;
+            for (size_t i = 0u; i < 4u; ++i) {
+                const uint64_t rot = (i == 0u) ? h : ((h >> (i * 16u)) | (h << (64u - i * 16u)));
+                const uint8_t v = counters[i * width + (static_cast<size_t>(rot) & mask)];
+                if (v < mn) mn = v;
+            }
+            return mn;
+        }
+
+        inline void observe_hash(uint64_t h) noexcept {
+            if (!active()) return;
+            ++samples;
+            if (samples >= counters.size() * 10u) {
+                for (uint8_t& c : counters) c >>= 1u;
+                samples = 0u;
+            }
+            const size_t width = counters.size() >> 2u;
+            const size_t mask  = width - 1u;
+            for (size_t i = 0u; i < 4u; ++i) {
+                const uint64_t rot = (i == 0u) ? h : ((h >> (i * 16u)) | (h << (64u - i * 16u)));
+                uint8_t& cell = counters[i * width + (static_cast<size_t>(rot) & mask)];
+                if (cell < 255u) ++cell;
+            }
+        }
+    };
+
     struct alignas(64) Shard {
-        mutable std::mutex    mu;
-        std::vector<uint32_t> buckets;
-        std::vector<Node>     nodes;
-        std::vector<uint8_t>  payloads;
-        size_t                capacity             = 0u;
-        size_t                size                 = 0u;
-        size_t                allocated            = 0u;
-        uint32_t              head                 = kInvalidIdx;
-        uint32_t              tail                 = kInvalidIdx;
-        uint32_t              free_head            = kInvalidIdx;
-        uint64_t              evictions            = 0u;
-        uint64_t              inserts              = 0u;
-        uint64_t              integrity_rejections = 0u;
+        mutable std::mutex mu;
+        SlabView<uint32_t> buckets;
+        SlabView<Node>     nodes;
+        SlabView<uint8_t>  payloads;
+        TinyLfuSketch      sketch;
+        size_t             capacity             = 0u;
+        size_t             size                 = 0u;
+        size_t             allocated            = 0u;
+        uint32_t           head                 = kInvalidIdx;
+        uint32_t           tail                 = kInvalidIdx;
+        uint32_t           free_head            = kInvalidIdx;
+        uint64_t           evictions            = 0u;
+        uint64_t           inserts              = 0u;
+        uint64_t           integrity_rejections = 0u;
+        uint64_t           admission_rejections = 0u;
     };
 
     static size_t bucket_count_for(size_t capacity) noexcept {
@@ -777,13 +961,15 @@ private:
         return detail::next_pow2_size(std::max<size_t>(16u, capacity));
     }
 
+    static size_t align_up_64(size_t x) noexcept {
+        return (x + 63u) & ~size_t(63u);
+    }
+
     static void reset_shard_locked(Shard& sh) noexcept {
-        sh.nodes.clear();
-        sh.nodes.shrink_to_fit();
-        sh.buckets.clear();
-        sh.buckets.shrink_to_fit();
-        sh.payloads.clear();
-        sh.payloads.shrink_to_fit();
+        sh.nodes.reset();
+        sh.buckets.reset();
+        sh.payloads.reset();
+        sh.sketch.reset();
         sh.capacity             = 0u;
         sh.size                 = 0u;
         sh.allocated            = 0u;
@@ -793,34 +979,64 @@ private:
         sh.evictions            = 0u;
         sh.inserts              = 0u;
         sh.integrity_rejections = 0u;
+        sh.admission_rejections = 0u;
     }
 
     bool init_locked(size_t entry_bytes,
                      size_t budget_bytes,
                      bool verify_integrity,
-                     size_t max_entries_override) {
+                     size_t max_entries_override,
+                     bool tinylfu_admission) {
         for (size_t s = 0u; s < kMaxShards; ++s) {
             reset_shard_locked(shards_[s]);
         }
+        arena_.release();
 
-        entry_bytes_      = entry_bytes;
-        budget_bytes_     = budget_bytes;
-        verify_integrity_ = verify_integrity;
-        capacity_         = 0u;
-        num_shards_       = 1u;
+        entry_bytes_       = entry_bytes;
+        budget_bytes_      = budget_bytes;
+        verify_integrity_  = verify_integrity;
+        tinylfu_admission_ = false;
+        capacity_          = 0u;
+        num_shards_        = 1u;
 
         if (entry_bytes == 0u || entry_bytes > kMaxEntryBytes) return false;
-        size_t cap = max_capacity_for_budget(budget_bytes, entry_bytes);
+        size_t cap0 = max_capacity_for_budget(budget_bytes, entry_bytes);
+        if (max_entries_override > 0u && max_entries_override < cap0) {
+            cap0 = max_entries_override;
+        }
+        if (cap0 == 0u) {
+            return true; // Disabled cleanly within budget
+        }
+
+        // Shard into 64 independent layer+hash LRU shards for large production caches
+        // (16 shards for mid-size test caches, 1 shard for tiny unit-test capacities/overrides).
+        const size_t nsh = (max_entries_override != 0u || cap0 < 512u)
+                               ? 1u
+                               : ((cap0 >= 2048u) ? kMaxShards : 16u);
+
+        // Reserve bounded TinyLFU Count-Min Sketch bytes (up to 4 MiB, L3-resident on GB10) strictly inside `budget_bytes`.
+        size_t per_shard_hist = 0u;
+        size_t eff_budget = budget_bytes;
+        if (tinylfu_admission && budget_bytes >= 256u) {
+            const size_t raw_total_hist = std::clamp<size_t>(budget_bytes / 64u, 16u * nsh, 1ull << 22);
+            size_t sh_hist = detail::next_pow2_size(std::max<size_t>(16u, raw_total_hist / nsh));
+            while (sh_hist > 16u && sh_hist * nsh > budget_bytes / 16u) {
+                sh_hist >>= 1u;
+            }
+            if (sh_hist >= 16u && sh_hist * nsh < budget_bytes) {
+                per_shard_hist = sh_hist;
+                eff_budget = budget_bytes - per_shard_hist * nsh;
+            }
+        }
+
+        size_t cap = max_capacity_for_budget(eff_budget, entry_bytes);
         if (max_entries_override > 0u && max_entries_override < cap) {
             cap = max_entries_override;
         }
         if (cap == 0u) {
-            return true; // Disabled cleanly within budget
+            return true;
         }
 
-        // Shard into 16 independent layer+hash LRU shards for all non-tiny caches
-        // (preserves exact single-LRU behavior for tiny unit-test capacities / overrides).
-        const size_t nsh = (cap >= 512u && max_entries_override == 0u) ? kMaxShards : 1u;
         std::array<size_t, kMaxShards> shard_caps{};
         if (nsh == 1u) {
             shard_caps[0] = cap;
@@ -830,59 +1046,87 @@ private:
             for (size_t s = 0u; s < nsh; ++s) {
                 shard_caps[s] = base + ((s < rem) ? 1u : 0u);
             }
-            // Enforce strict hard budget cap even across pow2 per-shard bucket tables
-            auto total_req = [&]() noexcept -> size_t {
-                size_t tot = 0u;
-                for (size_t s = 0u; s < nsh; ++s) {
-                    const size_t r = required_bytes_for_capacity(shard_caps[s], entry_bytes_);
-                    if (r == std::numeric_limits<size_t>::max() || tot > (std::numeric_limits<size_t>::max() - r)) {
-                        return std::numeric_limits<size_t>::max();
-                    }
-                    tot += r;
-                }
-                return tot;
-            };
-            while (total_req() > budget_bytes) {
-                size_t over = total_req() - budget_bytes;
-                const size_t per_slot = sizeof(Node) + entry_bytes_;
-                size_t step_all = std::max<size_t>(1u, over / (nsh * per_slot));
-                bool any_dec = false;
-                for (size_t s = 0u; s < nsh; ++s) {
-                    if (shard_caps[s] > 1u) {
-                        const size_t dec = std::min(step_all, shard_caps[s] - 1u);
-                        shard_caps[s] -= dec;
-                        any_dec = true;
-                        if (total_req() <= budget_bytes) break;
-                    }
-                }
-                if (!any_dec) break;
-            }
         }
 
-        size_t total_allocated_cap = 0u;
-        try {
+        // Compute exact 64-byte-aligned arena footprint across all shards + TinyLFU sketches,
+        // trimming shard capacities if alignment padding or pow2 buckets push over budget_bytes.
+        auto compute_arena_bytes = [&]() noexcept -> size_t {
+            size_t tot = 0u;
             for (size_t s = 0u; s < nsh; ++s) {
                 const size_t scap = shard_caps[s];
                 if (scap == 0u) continue;
-                const size_t bucket_cnt = bucket_count_for(scap);
-                size_t payload_bytes = 0u;
-                if (!detail::checked_mul_size(scap, entry_bytes_, payload_bytes)) {
-                    for (size_t k = 0u; k <= s; ++k) reset_shard_locked(shards_[k]);
-                    return false;
-                }
-                shards_[s].buckets.assign(bucket_cnt, kInvalidIdx);
-                shards_[s].nodes.resize(scap);
-                shards_[s].payloads.resize(payload_bytes);
-                shards_[s].capacity = scap;
-                total_allocated_cap += scap;
+                const size_t b_bytes = align_up_64(bucket_count_for(scap) * sizeof(uint32_t));
+                const size_t n_bytes = align_up_64(scap * sizeof(Node));
+                size_t raw_p = 0u;
+                if (!detail::checked_mul_size(scap, entry_bytes_, raw_p)) return std::numeric_limits<size_t>::max();
+                const size_t p_bytes = align_up_64(raw_p);
+                const size_t h_bytes = (per_shard_hist >= 16u) ? align_up_64(per_shard_hist) : 0u;
+                tot += b_bytes + n_bytes + p_bytes + h_bytes;
             }
-        } catch (const std::bad_alloc&) {
-            for (size_t s = 0u; s < nsh; ++s) reset_shard_locked(shards_[s]);
+            return tot;
+        };
+
+        while (compute_arena_bytes() > budget_bytes) {
+            const size_t over = compute_arena_bytes() - budget_bytes;
+            const size_t per_slot = sizeof(Node) + entry_bytes_;
+            const size_t step_all = std::max<size_t>(1u, over / std::max<size_t>(1u, nsh * per_slot));
+            bool any_dec = false;
+            for (size_t s = 0u; s < nsh; ++s) {
+                if (shard_caps[s] > 1u) {
+                    const size_t dec = std::min(step_all, shard_caps[s] - 1u);
+                    shard_caps[s] -= dec;
+                    any_dec = true;
+                    if (compute_arena_bytes() <= budget_bytes) break;
+                }
+            }
+            if (!any_dec) break;
+        }
+
+        const size_t total_arena_bytes = compute_arena_bytes();
+        if (total_arena_bytes == 0u || total_arena_bytes > budget_bytes) {
+            return true;
+        }
+        if (!arena_.allocate(total_arena_bytes)) {
             return false;
         }
 
-        num_shards_ = nsh;
-        capacity_   = total_allocated_cap;
+        uint8_t* cursor = arena_.data();
+        size_t total_allocated_cap = 0u;
+        for (size_t s = 0u; s < nsh; ++s) {
+            const size_t scap = shard_caps[s];
+            if (scap == 0u) continue;
+            const size_t bucket_cnt = bucket_count_for(scap);
+            const size_t b_bytes    = align_up_64(bucket_cnt * sizeof(uint32_t));
+            const size_t n_bytes    = align_up_64(scap * sizeof(Node));
+            const size_t p_bytes    = align_up_64(scap * entry_bytes_);
+            const size_t h_bytes    = (per_shard_hist >= 16u) ? align_up_64(per_shard_hist) : 0u;
+
+            auto* b_ptr = reinterpret_cast<uint32_t*>(cursor);
+            cursor += b_bytes;
+            auto* n_ptr = reinterpret_cast<Node*>(cursor);
+            cursor += n_bytes;
+            auto* p_ptr = cursor;
+            cursor += p_bytes;
+            uint8_t* h_ptr = nullptr;
+            if (per_shard_hist >= 16u) {
+                h_ptr = cursor;
+                cursor += h_bytes;
+            }
+
+            shards_[s].buckets.bind(b_ptr, bucket_cnt);
+            std::fill(shards_[s].buckets.begin(), shards_[s].buckets.end(), kInvalidIdx);
+            shards_[s].nodes.bind(n_ptr, scap);
+            shards_[s].payloads.bind(p_ptr, scap * entry_bytes_);
+            if (h_ptr) {
+                shards_[s].sketch.bind(h_ptr, per_shard_hist);
+            }
+            shards_[s].capacity = scap;
+            total_allocated_cap += scap;
+        }
+
+        num_shards_        = nsh;
+        capacity_          = total_allocated_cap;
+        tinylfu_admission_ = (per_shard_hist >= 16u);
         return true;
     }
 
@@ -893,6 +1137,7 @@ private:
         for (size_t i = 0u; i < sh.allocated; ++i) {
             sh.nodes[i] = Node{};
         }
+        sh.sketch.clear();
         sh.size      = 0u;
         sh.allocated = 0u;
         sh.head      = kInvalidIdx;
@@ -900,15 +1145,19 @@ private:
         sh.free_head = kInvalidIdx;
     }
 
-    static uint32_t find_index_shard_locked(const Shard& sh, const EngramKey& key) noexcept {
+    static uint32_t find_index_shard_locked_h(const Shard& sh, const EngramKey& key, uint64_t kh) noexcept {
         if (sh.buckets.empty() || sh.size == 0u) return kInvalidIdx;
-        const size_t b = static_cast<size_t>(hash_engram_key(key)) & (sh.buckets.size() - 1u);
+        const size_t b = static_cast<size_t>(kh) & (sh.buckets.size() - 1u);
         uint32_t cur = sh.buckets[b];
         while (cur != kInvalidIdx) {
             if (sh.nodes[cur].key == key) return cur;
             cur = sh.nodes[cur].hash_next;
         }
         return kInvalidIdx;
+    }
+
+    static uint32_t find_index_shard_locked(const Shard& sh, const EngramKey& key) noexcept {
+        return find_index_shard_locked_h(sh, key, hash_engram_key(key));
     }
 
     static void prefetch_bucket_shard_locked(const Shard& sh, const EngramKey& key) noexcept {
@@ -998,7 +1247,11 @@ private:
                              bool* corrupted_out) noexcept {
         if (corrupted_out) *corrupted_out = false;
         if (sh.capacity == 0u || !dst_buf || dst_len != entry_bytes_) return false;
-        const uint32_t idx = find_index_shard_locked(sh, key);
+        const uint64_t kh = hash_engram_key(key);
+        if (sh.sketch.active()) {
+            sh.sketch.observe_hash(kh);
+        }
+        const uint32_t idx = find_index_shard_locked_h(sh, key, kh);
         if (idx == kInvalidIdx) return false;
 
         const uint8_t* src = sh.payloads.data() + static_cast<size_t>(idx) * entry_bytes_;
@@ -1020,14 +1273,17 @@ private:
                              const EngramKey& key,
                              const void* src_buf,
                              size_t src_len,
-                             bool* evicted_out) noexcept {
+                             bool* evicted_out,
+                             bool* rejected_out = nullptr) noexcept {
         if (evicted_out) *evicted_out = false;
+        if (rejected_out) *rejected_out = false;
         if (sh.capacity == 0u || !src_buf || src_len != entry_bytes_) return false;
 
         const auto* src_bytes = static_cast<const uint8_t*>(src_buf);
+        const uint64_t kh  = hash_engram_key(key);
         const uint64_t tag = verify_integrity_ ? compute_integrity_tag(key, src_bytes, entry_bytes_) : 0u;
 
-        const uint32_t existing = find_index_shard_locked(sh, key);
+        const uint32_t existing = find_index_shard_locked_h(sh, key, kh);
         if (existing != kInvalidIdx) {
             uint8_t* dst = sh.payloads.data() + static_cast<size_t>(existing) * entry_bytes_;
             std::memcpy(dst, src_bytes, entry_bytes_);
@@ -1047,8 +1303,19 @@ private:
             idx = static_cast<uint32_t>(sh.allocated++);
             ++sh.size;
         } else {
-            // Evict LRU tail within this shard
+            // Shard is full: when TinyLFU admission is active, shield hotter LRU-tail entries
+            // from one-shot prefill scan rows (second-chance promote surviving hot victims).
             idx = sh.tail;
+            if (sh.sketch.active()) {
+                const uint8_t inc_freq = sh.sketch.estimate_hash(kh);
+                const uint8_t vic_freq = sh.sketch.estimate_hash(hash_engram_key(sh.nodes[idx].key));
+                if (inc_freq < vic_freq) {
+                    ++sh.admission_rejections;
+                    lru_move_to_front_shard_locked(sh, idx);
+                    if (rejected_out) *rejected_out = true;
+                    return false;
+                }
+            }
             hash_remove_shard_locked(sh, idx);
             lru_unlink_shard_locked(sh, idx);
             ++sh.evictions;
@@ -1062,18 +1329,22 @@ private:
         sh.nodes[idx].hash_next = kInvalidIdx;
         sh.nodes[idx].flags     = kFlagOccupied;
         std::memcpy(sh.payloads.data() + static_cast<size_t>(idx) * entry_bytes_, src_bytes, entry_bytes_);
-        hash_insert_shard_locked(sh, idx);
+        const size_t b = static_cast<size_t>(kh) & (sh.buckets.size() - 1u);
+        sh.nodes[idx].hash_next = sh.buckets[b];
+        sh.buckets[b] = idx;
         lru_push_front_shard_locked(sh, idx);
         ++sh.inserts;
         return true;
     }
 
+    HugeArena                     arena_;
     std::array<Shard, kMaxShards> shards_;
-    size_t                        num_shards_       = 1u;
-    size_t                        entry_bytes_      = 0u;
-    size_t                        budget_bytes_     = 0u;
-    size_t                        capacity_         = 0u;
-    bool                          verify_integrity_ = true;
+    size_t                        num_shards_        = 1u;
+    size_t                        entry_bytes_       = 0u;
+    size_t                        budget_bytes_      = 0u;
+    size_t                        capacity_          = 0u;
+    bool                          verify_integrity_  = true;
+    bool                          tinylfu_admission_ = false;
 };
 
 // ============================================================================
@@ -1087,18 +1358,20 @@ struct HotCacheConfig {
     size_t   tier2_max_entries     = 0u;                         // 0 = derive strictly from tier2_budget_bytes
     bool     verify_integrity      = true;
     bool     admit_misses_to_tier2 = true;
+    bool     tinylfu_admission     = false;                      // Opt-in scan-resistant 4-hash Count-Min TinyLFU filter
 };
 
 struct CacheStats {
-    uint64_t total_lookups        = 0u;
-    uint64_t tier1_hits           = 0u;
-    uint64_t tier2_hits           = 0u;
-    uint64_t nvme_misses          = 0u;
-    uint64_t bytes_saved_nvme     = 0u;
-    uint64_t nvme_bytes_missed    = 0u;
-    uint64_t tier2_inserts        = 0u;
-    uint64_t tier2_evictions      = 0u;
-    uint64_t integrity_rejections = 0u;
+    uint64_t total_lookups              = 0u;
+    uint64_t tier1_hits                 = 0u;
+    uint64_t tier2_hits                 = 0u;
+    uint64_t nvme_misses                = 0u;
+    uint64_t bytes_saved_nvme           = 0u;
+    uint64_t nvme_bytes_missed          = 0u;
+    uint64_t tier2_inserts              = 0u;
+    uint64_t tier2_evictions            = 0u;
+    uint64_t tier2_admission_rejections = 0u;
+    uint64_t integrity_rejections       = 0u;
 
     uint64_t total_hits() const noexcept {
         return tier1_hits + tier2_hits;
@@ -1180,6 +1453,46 @@ struct PackedPagePlan {
     }
 };
 
+// Which rows of a batch have come up before. A new batch raises the epoch instead of clearing the table. Several threads may
+// ask at once if each has its own part of the table (`lane` of `lanes`, a power of two) and the same row always the same lane.
+class SeenRows {
+public:
+    void begin(size_t rows) {
+        size_t cap = 256u;
+        while (cap < rows * 2u && cap <= (std::numeric_limits<size_t>::max() >> 1u)) cap <<= 1u;
+        if (ids_.size() < cap) {
+            std::vector<uint64_t> ids(cap, 0u);
+            std::vector<uint32_t> epochs(cap, 0u);
+            ids_.swap(ids);
+            epochs_.swap(epochs);
+            epoch_ = 0u;
+        }
+        if (++epoch_ == 0u) {
+            std::fill(epochs_.begin(), epochs_.end(), 0u);
+            epoch_ = 1u;
+        }
+    }
+    // True the first time. A lane that got far more rows than its share runs full; it then says true again.
+    bool first(uint64_t id, size_t lane = 0u, size_t lanes = 1u) noexcept {
+        const size_t part = ids_.size() / lanes, base = lane * part;
+        size_t at = static_cast<size_t>(detail::splitmix64(id)) & (part - 1u);
+        for (size_t tries = 0u; tries < part; ++tries, at = (at + 1u) & (part - 1u)) {
+            if (epochs_[base + at] != epoch_) {
+                epochs_[base + at] = epoch_;
+                ids_[base + at]    = id;
+                return true;
+            }
+            if (ids_[base + at] == id) return false;
+        }
+        return true;
+    }
+
+private:
+    std::vector<uint64_t> ids_;
+    std::vector<uint32_t> epochs_;
+    uint32_t              epoch_ = 0u;
+};
+
 class EngramHotCache {
 public:
     EngramHotCache() = default;
@@ -1197,7 +1510,8 @@ public:
 
         cfg_ = cfg;
         tier1_.reset();
-        if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity, cfg_.tier2_max_entries)) {
+        if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity,
+                         cfg_.tier2_max_entries, cfg_.tinylfu_admission)) {
             return false;
         }
         reset_stats();
@@ -1576,23 +1890,28 @@ public:
 
         const size_t nsh = tier2_.num_shards();
         if (nsh <= 1u) {
-            uint64_t ins = 0u, ev = 0u;
+            uint64_t ins = 0u, ev = 0u, rej = 0u;
             std::lock_guard<std::mutex> lk(tier2_.shards_[0].mu);
             for (const EngramMiss& m : misses) {
                 if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
                 if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
                 bool evicted = false;
-                if (tier2_.insert_shard_locked(tier2_.shards_[0], m.key, m.dst_buf, cfg_.entry_bytes, &evicted)) {
+                bool rejected = false;
+                if (tier2_.insert_shard_locked(tier2_.shards_[0], m.key, m.dst_buf, cfg_.entry_bytes, &evicted, &rejected)) {
                     ++ins;
                     if (evicted) ++ev;
+                } else if (rejected) {
+                    ++rej;
                 }
             }
             if (ins) stats_tier2_inserts_.fetch_add(ins, std::memory_order_relaxed);
             if (ev)  stats_tier2_evictions_.fetch_add(ev, std::memory_order_relaxed);
+            if (rej) stats_tier2_admission_rejections_.fetch_add(rej, std::memory_order_relaxed);
             return;
         }
 
-        std::array<std::vector<const EngramMiss*>, SessionEngramReplayCache::kMaxShards> per_shard{};
+        thread_local std::array<std::vector<const EngramMiss*>, SessionEngramReplayCache::kMaxShards> per_shard;
+        for (size_t s = 0u; s < nsh; ++s) per_shard[s].clear();
         for (const EngramMiss& m : misses) {
             if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
             if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
@@ -1600,7 +1919,7 @@ public:
         }
 
         constexpr size_t kCommitSlice = 256u;
-        uint64_t total_ins = 0u, total_ev = 0u;
+        uint64_t total_ins = 0u, total_ev = 0u, total_rej = 0u;
         for (size_t s = 0u; s < nsh; ++s) {
             const auto& vec = per_shard[s];
             if (vec.empty()) continue;
@@ -1610,15 +1929,96 @@ public:
                 std::lock_guard<std::mutex> lk(sh.mu);
                 for (size_t k = off; k < end; ++k) {
                     bool evicted = false;
-                    if (tier2_.insert_shard_locked(sh, vec[k]->key, vec[k]->dst_buf, cfg_.entry_bytes, &evicted)) {
+                    bool rejected = false;
+                    if (tier2_.insert_shard_locked(sh, vec[k]->key, vec[k]->dst_buf, cfg_.entry_bytes, &evicted, &rejected)) {
                         ++total_ins;
                         if (evicted) ++total_ev;
+                    } else if (rejected) {
+                        ++total_rej;
                     }
                 }
             }
         }
         if (total_ins) stats_tier2_inserts_.fetch_add(total_ins, std::memory_order_relaxed);
         if (total_ev)  stats_tier2_evictions_.fetch_add(total_ev, std::memory_order_relaxed);
+        if (total_rej) stats_tier2_admission_rejections_.fetch_add(total_rej, std::memory_order_relaxed);
+    }
+
+    // Opt-in multi-threaded prefill row-cache commit (`DS41_ENGRAM_COMMIT_POOL=1`, default 0;
+    // with per-lane CommitLanes room cap).
+    // Each lane owns strictly disjoint Tier-2 shards (`shard_idx % kCommitLanes == lane`), so no
+    // two workers ever touch the same shard, LRU, or TinyLFU sketch. Produces bit-identical cache
+    // contents for any thread count or lane order. Throws only before any worker writes rows,
+    // leaving the cache unchanged on std::bad_alloc.
+    static constexpr size_t kCommitLanes = 8u;
+    struct CommitLanes {
+        SeenRows                                          seen;
+        std::array<std::vector<uint32_t>, kCommitLanes>   rows;
+    };
+    template <class ParallelFor>
+    bool commit_misses_lanes(const std::vector<EngramMiss>& misses, CommitLanes& c, ParallelFor&& parallel_for) {
+        if (!initialized_ || !cfg_.admit_misses_to_tier2 || tier2_.capacity() == 0u) return false;
+        const size_t nsh = tier2_.num_shards();
+        if (nsh < kCommitLanes || (nsh & (kCommitLanes - 1u)) != 0u) return false;
+        if (misses.empty()) return true;
+        // Reserve room on the calling thread so no worker allocates. Each lane gets ~1/8 of the
+        // misses + 25% slack (+256); rows beyond `room` are skipped rather than risking OOM.
+        const size_t room = misses.size() / kCommitLanes + misses.size() / (4u * kCommitLanes) + 256u;
+        c.seen.begin(misses.size());
+        for (auto& r : c.rows) {
+            r.clear();
+            r.reserve(room);
+        }
+        std::atomic<uint64_t> total_ins{0u}, total_ev{0u}, total_rej{0u};
+        constexpr size_t kCommitSlice = 256u;
+        parallel_for(kCommitLanes, size_t{1}, [&](size_t begin, size_t end) {
+            uint64_t loc_ins = 0u, loc_ev = 0u, loc_rej = 0u;
+            for (size_t lane = begin; lane < end; ++lane) {
+                auto& lrows = c.rows[lane];
+                for (size_t i = 0u; i < misses.size(); ++i) {
+                    const EngramMiss& m = misses[i];
+                    const size_t sh_idx = tier2_.shard_index_for(m.key);
+                    if ((sh_idx & (kCommitLanes - 1u)) != lane) continue;
+                    if (!c.seen.first(hash_engram_key(m.key), lane, kCommitLanes)) continue;
+                    if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
+                    if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
+                    if (lrows.size() == room) break;
+                    lrows.push_back(static_cast<uint32_t>(i));
+                }
+                if (lrows.empty()) continue;
+                for (size_t s = lane; s < nsh; s += kCommitLanes) {
+                    auto& sh = tier2_.shards_[s];
+                    size_t k = 0u;
+                    while (k < lrows.size()) {
+                        // Find next entry belonging to shard `s` before taking its lock.
+                        while (k < lrows.size() && tier2_.shard_index_for(misses[lrows[k]].key) != s) ++k;
+                        if (k >= lrows.size()) break;
+                        std::lock_guard<std::mutex> lk(sh.mu);
+                        size_t slice = 0u;
+                        for (; k < lrows.size() && slice < kCommitSlice; ++k) {
+                            const EngramMiss& m = misses[lrows[k]];
+                            if (tier2_.shard_index_for(m.key) != s) continue;
+                            bool evicted = false;
+                            bool rejected = false;
+                            if (tier2_.insert_shard_locked(sh, m.key, m.dst_buf, cfg_.entry_bytes, &evicted, &rejected)) {
+                                ++loc_ins;
+                                if (evicted) ++loc_ev;
+                            } else if (rejected) {
+                                ++loc_rej;
+                            }
+                            ++slice;
+                        }
+                    }
+                }
+            }
+            if (loc_ins) total_ins.fetch_add(loc_ins, std::memory_order_relaxed);
+            if (loc_ev)  total_ev.fetch_add(loc_ev, std::memory_order_relaxed);
+            if (loc_rej) total_rej.fetch_add(loc_rej, std::memory_order_relaxed);
+        });
+        if (const uint64_t v = total_ins.load(std::memory_order_relaxed)) stats_tier2_inserts_.fetch_add(v, std::memory_order_relaxed);
+        if (const uint64_t v = total_ev.load(std::memory_order_relaxed))  stats_tier2_evictions_.fetch_add(v, std::memory_order_relaxed);
+        if (const uint64_t v = total_rej.load(std::memory_order_relaxed)) stats_tier2_admission_rejections_.fetch_add(v, std::memory_order_relaxed);
+        return true;
     }
 
     // Convenience end-to-end helper:
@@ -1802,20 +2202,22 @@ public:
         stats_nvme_bytes_missed_.store(0u, std::memory_order_relaxed);
         stats_tier2_inserts_.store(0u, std::memory_order_relaxed);
         stats_tier2_evictions_.store(0u, std::memory_order_relaxed);
+        stats_tier2_admission_rejections_.store(0u, std::memory_order_relaxed);
         stats_integrity_rejections_.store(0u, std::memory_order_relaxed);
     }
 
     CacheStats stats() const noexcept {
         CacheStats s{};
-        s.total_lookups        = stats_total_lookups_.load(std::memory_order_relaxed);
-        s.tier1_hits           = stats_tier1_hits_.load(std::memory_order_relaxed);
-        s.tier2_hits           = stats_tier2_hits_.load(std::memory_order_relaxed);
-        s.nvme_misses          = stats_nvme_misses_.load(std::memory_order_relaxed);
-        s.bytes_saved_nvme     = stats_bytes_saved_nvme_.load(std::memory_order_relaxed);
-        s.nvme_bytes_missed    = stats_nvme_bytes_missed_.load(std::memory_order_relaxed);
-        s.tier2_inserts        = stats_tier2_inserts_.load(std::memory_order_relaxed);
-        s.tier2_evictions      = stats_tier2_evictions_.load(std::memory_order_relaxed);
-        s.integrity_rejections = stats_integrity_rejections_.load(std::memory_order_relaxed);
+        s.total_lookups              = stats_total_lookups_.load(std::memory_order_relaxed);
+        s.tier1_hits                 = stats_tier1_hits_.load(std::memory_order_relaxed);
+        s.tier2_hits                 = stats_tier2_hits_.load(std::memory_order_relaxed);
+        s.nvme_misses                = stats_nvme_misses_.load(std::memory_order_relaxed);
+        s.bytes_saved_nvme           = stats_bytes_saved_nvme_.load(std::memory_order_relaxed);
+        s.nvme_bytes_missed          = stats_nvme_bytes_missed_.load(std::memory_order_relaxed);
+        s.tier2_inserts              = stats_tier2_inserts_.load(std::memory_order_relaxed);
+        s.tier2_evictions            = stats_tier2_evictions_.load(std::memory_order_relaxed);
+        s.tier2_admission_rejections = stats_tier2_admission_rejections_.load(std::memory_order_relaxed);
+        s.integrity_rejections       = stats_integrity_rejections_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -1841,6 +2243,7 @@ private:
     std::atomic<uint64_t>    stats_nvme_bytes_missed_{0u};
     std::atomic<uint64_t>    stats_tier2_inserts_{0u};
     std::atomic<uint64_t>    stats_tier2_evictions_{0u};
+    std::atomic<uint64_t>    stats_tier2_admission_rejections_{0u};
     std::atomic<uint64_t>    stats_integrity_rejections_{0u};
     bool                     initialized_ = false;
 };
@@ -1949,6 +2352,12 @@ inline bool engram_gpu_dequant_enabled_from_env() noexcept {
 
 inline bool engram_lookahead_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_LOOKAHEAD", true);
+}
+
+// Opt-in scan-resistant 4-hash Count-Min TinyLFU admission filter for the Tier-2
+// Engram cache (`DS41_ENGRAM_TINYLFU`, default OFF=0; set 1 to enable).
+inline bool engram_tinylfu_enabled_from_env() noexcept {
+    return parse_engram_bool_env("DS41_ENGRAM_TINYLFU", false);
 }
 
 // Pass 18E: 8-way parallel sharded HotCache resolve (`DS41_ENGRAM_PAR_CACHE`, default ON=1).

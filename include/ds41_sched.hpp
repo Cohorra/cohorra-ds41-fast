@@ -198,7 +198,9 @@ struct PrefillQueueItem {
     // DS41_PREFIX_INFLIGHT_SHARE: rows this prompt still has to prefill until the nearest request
     // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
     int32_t  unblock_tokens   = 0;
-    uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
+    uint64_t arrival            = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
+    int32_t  even_rows          = 0; // DS41_PREFILL_EVEN_ROWS for next_long_chunk(), 0 = full chunks and a rest
+    bool     allow_tail_balance = true; // Persistent per-request flag (false for vision prompts)
 };
 
 struct PrefillFairness {
@@ -351,6 +353,78 @@ inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noe
     return is_short ? max_chunk : ((max_chunk / 2) * 2);
 }
 
+// Default threshold when DS41_PREFILL_EVEN_ROWS=1.
+inline constexpr int32_t kPrefillEvenRowsDefault = 10240;
+
+// DS41_PREFILL_EVEN_ROWS=<rows>, default 0 = off: see next_long_chunk(). `1` takes kPrefillEvenRowsDefault.
+inline int32_t prefill_even_rows(const char* v) noexcept {
+    const int rows = (v && *v) ? std::atoi(v) : 0;
+    return rows == 1 ? kPrefillEvenRowsDefault : std::clamp(rows, 0, 16384);
+}
+
+// Rows of the next chunk of a long prompt that has `remaining` rows left. If the rest behind the full chunks is shorter
+// than `even_rows`, all rows go into the same number of even chunks, unless those would be shorter than that as well.
+// Leaves output bits 0-ULP identical: from DS41_PREFIX_CLASS_MIN_M (1025) rows on, kernels give a row the same bits in
+// every chunk. Chunk borders depend solely on the prompt, never on concurrent traffic.
+inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, int32_t even_rows) noexcept {
+    constexpr int32_t kGranule = 128, kMinRest = 1025;
+    if (remaining <= chunk) return remaining;
+    if (even_rows <= 0) return chunk;
+    const int32_t n    = (remaining + chunk - 1) / chunk;
+    const int32_t rest = remaining - (n - 1) * chunk;
+    const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
+    return rest >= even_rows || rest < kMinRest || even < even_rows ? chunk : even;
+}
+
+// Balanced prefill tail chunking (DS41_PREFILL_TAIL_BALANCE, opt-in default 0).
+// Design inspired by NVIDIA Flare (Apache-2.0): when a prompt's final two chunks would otherwise
+// split as [C, tail] with tail < kPrefillTailBalanceMinRows (4096 = kKernelClassMinRows), split
+// those final two chunks evenly on a 128-row boundary (matching kGranule / kScaleTileAlignRows)
+// so both chunks stay >= 4096 (full prefill kernel class, avoiding the small-tail cliff).
+inline constexpr int32_t kPrefillTailBalanceMinRows   = 4096;
+inline constexpr int32_t kPrefillTailBalanceAlignRows = 128;
+
+inline bool parse_prefill_tail_balance_env(const char* v) noexcept {
+    if (!v || !*v) return false;
+    return std::atoi(v) != 0;
+}
+
+inline bool prefill_tail_balance_from_env() noexcept {
+    return parse_prefill_tail_balance_env(std::getenv("DS41_PREFILL_TAIL_BALANCE"));
+}
+
+inline constexpr int32_t balanced_long_prefill_chunk(
+    int32_t remaining_tokens,
+    int32_t fixed_long_chunk,
+    bool tail_balance = false,
+    int32_t min_tail_rows = kPrefillTailBalanceMinRows
+) noexcept {
+    const int32_t c = (fixed_long_chunk / 2) * 2;
+    if (remaining_tokens <= 0 || c <= 0) return 0;
+    if (!tail_balance || remaining_tokens <= c || min_tail_rows <= 0 || c < 2 * min_tail_rows) {
+        return std::min(c, remaining_tokens);
+    }
+    if (remaining_tokens - c >= min_tail_rows) {
+        return c;
+    }
+    const int32_t half = (remaining_tokens + 1) / 2;
+    const int32_t aligned_down = (half / kPrefillTailBalanceAlignRows) * kPrefillTailBalanceAlignRows;
+    const int32_t aligned_up   = ((half + kPrefillTailBalanceAlignRows - 1) / kPrefillTailBalanceAlignRows) *
+                                 kPrefillTailBalanceAlignRows;
+    if (aligned_down >= min_tail_rows && aligned_down <= c &&
+        (remaining_tokens - aligned_down) >= min_tail_rows && (remaining_tokens - aligned_down) <= c) {
+        return aligned_down;
+    }
+    if (aligned_up >= min_tail_rows && aligned_up <= c &&
+        (remaining_tokens - aligned_up) >= min_tail_rows && (remaining_tokens - aligned_up) <= c) {
+        return aligned_up;
+    }
+    int32_t even_half = (half / 2) * 2;
+    if (even_half < min_tail_rows) even_half = ((min_tail_rows + 1) / 2) * 2;
+    if (even_half > c) even_half = c;
+    return even_half;
+}
+
 // Traffic-invariant interleaved prefill scheduler:
 //  - If short prompts wait, they run in their own micro-prefill turn (up to max_short_per_step)
 //    without altering the fixed chunk size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
@@ -361,7 +435,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     int32_t short_thresh = 256,
     int32_t max_short_per_step = 4,
     PrefillFairness* fairness = nullptr,
-    PrefillOrder order = {}
+    PrefillOrder order = {},
+    bool tail_balance = false
 ) {
     std::vector<PrefillQueueItem> shorts, longs;
     for (const auto& q : queue) {
@@ -407,10 +482,13 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
-        // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
+        // Strict fixed even chunk size (or balanced final pair when tail_balance is enabled for this request)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
         const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
-        int32_t take = std::min(aligned_chunk, next.remaining_tokens);
+        const bool req_tb = tail_balance && next.allow_tail_balance;
+        int32_t take = req_tb
+            ? balanced_long_prefill_chunk(next.remaining_tokens, aligned_chunk, true)
+            : next_long_chunk(next.remaining_tokens, aligned_chunk, next.even_rows);
         plan.push_back({next.request_id, take, false});
     }
     return plan;

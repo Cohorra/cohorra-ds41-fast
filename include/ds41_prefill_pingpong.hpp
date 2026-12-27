@@ -205,6 +205,39 @@ inline int32_t effective_min_rows(bool glp_steered) noexcept {
     return glp_steered ? kGlpPingPongMinTokens : kAutoPingPongMinTokens;
 }
 
+// Opt-in 8K prefill overlap switch (`DS41_A4_8K_OPT`, default OFF = 0): early mbA release in prefill ping-pong
+// (Engram layers close/run mbA before waiting on mbB.ev_w2_rs, non-deferred mbA drain when mbB
+// falls back, and CQSP-64 wq_b overlap ahead of kv_ag join). Pure stream-schedule optimization:
+// zero collective divergence, zero startup-digest change, 0-ULP bit-exact.
+inline constexpr bool parse_a4_8k_opt(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_a4_8k_opt() noexcept {
+    static const bool on = parse_a4_8k_opt(std::getenv("DS41_A4_8K_OPT"));
+    return on;
+}
+
+struct A4EarlyMbAReleasePlan {
+    bool engram_release_mba_first = false;
+    bool h16_immediate_mba_drain  = false;
+    bool cqsp64_overlap_kv        = false;
+};
+
+inline constexpr A4EarlyMbAReleasePlan plan_a4_8k_early_mba_release(
+    bool a4_8k_opt,
+    bool is_mode2,
+    bool wire_b_valid,
+    bool eng_layer,
+    bool has_prev
+) noexcept {
+    A4EarlyMbAReleasePlan p{};
+    if (!a4_8k_opt) return p;
+    p.engram_release_mba_first = eng_layer && has_prev;
+    p.h16_immediate_mba_drain  = !wire_b_valid;
+    p.cqsp64_overlap_kv        = !is_mode2;
+    return p;
+}
+
 struct PingPongConfig {
     int32_t      total_tokens           = 8192;
     int32_t      hidden_size            = kHiddenSize;       // 5120 production; lowerable for toy parity tests

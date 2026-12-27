@@ -80,11 +80,13 @@ void test_engram_tier2_sharded_concurrency() {
     assert(cache.tier2().num_shards() == SessionEngramReplayCache::kMaxShards);
 
     // Verify L1 (layer_id=1) and L14 (layer_id=14) map to completely disjoint shard sets!
+    const size_t nsh  = cache.tier2().num_shards();
+    const size_t half = nsh >> 1u;
     for (uint64_t h = 0; h < 2048; ++h) {
         const size_t s1  = cache.tier2().shard_index_for(EngramKey{1u, 0u, 1u, h});
         const size_t s14 = cache.tier2().shard_index_for(EngramKey{14u, 0u, 1u, h});
-        assert(s1 >= 8u && s1 < 16u);
-        assert(s14 < 8u);
+        assert(s1 >= half && s1 < nsh);
+        assert(s14 < half);
     }
 
     // Pre-populate 4,096 L14 entries with deterministic payloads

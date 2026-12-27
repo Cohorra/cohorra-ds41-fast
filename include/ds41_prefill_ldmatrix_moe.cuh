@@ -718,7 +718,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                         const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                             __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
 #else
@@ -734,7 +734,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                         const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                             __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
 #else
@@ -786,7 +786,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                         const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                             __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
 #else
@@ -802,7 +802,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                         const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                             __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
 #else
@@ -862,7 +862,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                         #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const int ni = pair * 2 + k;
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                             const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                                 __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
 #else
@@ -879,7 +879,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                         #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const int ni = pair * 2 + k;
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
                             const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
                                 __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
 #else

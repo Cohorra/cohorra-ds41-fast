@@ -426,7 +426,7 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
         const uint8_t s = dev_ue8m0_from_amax_fp4(amax);
         const float scaled = v * dev_ue8m0_to_inv_float(s);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kIndexHeadDim + tid;
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
         const uint8_t nib = ds41::prim::float_to_fp4_e2m1_nibble(scaled);
         if (idx_k_pool) {
             const float q = ds41::prim::fp4_e2m1_nibble_to_float(nib);
@@ -464,7 +464,7 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
         const uint8_t sc_u8 = dev_float_to_fp8_e4m3(clamped * (1.0f / 6.0f));
         const float sc = dev_fp8_e4m3_to_float(sc_u8);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kHeadDim + d;
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
         // Keep FP32 v/sc (no BF16 underflow drift!); clear nibble 8 (-0.0) -> 0 for packed format
         // while keeping -0.0 in BF16 QDQ output, matching stock (q < 0.0f) re-encode 0-ULP!
         // keep_neg_zero leaves nibble 8 in the packed format too.
@@ -520,7 +520,7 @@ struct PrefillIndexWriter {
     __device__ __forceinline__ void operator()(int pg, int row, int d, __nv_bfloat16 bf) const {
         const float v = __bfloat162float(bf);
         const float amax = ds41::prim::warp_amax_f32_full(v);
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
         const uint8_t sc = ds41::prim::ue8m0_from_amax_fp4(amax);
         const float scaled_v = v * ds41::longctx::lctx_ue8m0_to_inv_float(sc);
         const float scaled_odd = __shfl_xor_sync(0xffffffffu, scaled_v, 1);

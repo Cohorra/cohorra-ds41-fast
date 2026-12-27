@@ -33,6 +33,22 @@ namespace ds41::csa2_prune {
 inline constexpr int kCertPageKeys   = 64; // keys per PackedIndexPage
 inline constexpr int kCertSuperPages = 64; // page centroids per super-page
 
+// Committed-only certificate boundary: only full pages whose 64 keys are ALL committed
+// may ever be certified or cached; speculative / uncommitted pages always stay +INF!
+inline constexpr int committed_cert_pages(int committed_entries) noexcept {
+    return (committed_entries > 0) ? (committed_entries / kCertPageKeys) : 0;
+}
+
+inline constexpr int certifiable_entries(
+    int visible_entries,
+    int committed_entries,
+    bool speculative_batch = false
+) noexcept {
+    if (speculative_batch || visible_entries <= 0 || committed_entries <= 0) return 0;
+    const int lim = (visible_entries < committed_entries) ? visible_entries : committed_entries;
+    return (lim / kCertPageKeys) * kCertPageKeys;
+}
+
 // Pages [first_page, end_page) that must be built before the indexer runs. The range always
 // reaches the end of the last super-page: pages past the context need their +INF radius.
 struct CertBuildRange {
@@ -78,6 +94,27 @@ public:
     void commit(int slot, int src, int max_entries) noexcept {
         if (!valid_source(src) || slot < 0) return;
         entries_[static_cast<size_t>(src)] = Entry{slot, std::max(max_entries, 0) / kCertPageKeys};
+    }
+
+    // Committed-only plan & commit: never certify or record speculative/uncommitted pages!
+    CertBuildRange plan_committed(
+        int slot, int src, int visible_entries, int committed_entries, bool speculative_batch = false
+    ) const noexcept {
+        const int entries = std::max(visible_entries, 0);
+        const int pages = (entries + kCertPageKeys - 1) / kCertPageKeys;
+        CertBuildRange r;
+        r.end_page = (pages + kCertSuperPages - 1) / kCertSuperPages * kCertSuperPages;
+        const int cert_pages = committed_cert_pages(certifiable_entries(visible_entries, committed_entries, speculative_batch));
+        r.first_page = std::min(valid_pages(slot, src), cert_pages);
+        return r;
+    }
+
+    void commit_committed(
+        int slot, int src, int visible_entries, int committed_entries, bool speculative_batch = false
+    ) noexcept {
+        if (!valid_source(src) || slot < 0) return;
+        const int cert_pages = committed_cert_pages(certifiable_entries(visible_entries, committed_entries, speculative_batch));
+        entries_[static_cast<size_t>(src)] = Entry{slot, cert_pages};
     }
 
     int valid_pages(int slot, int src) const noexcept {

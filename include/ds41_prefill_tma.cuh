@@ -593,7 +593,7 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
     constexpr int K_BLKS_STEP = K_STEP / 32;
     constexpr uint32_t kTxBytes = static_cast<uint32_t>(M_TILE * K_STEP + N_TILE * K_STEP);
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemT*>(dyn_smem);
 
     const int grp_id = static_cast<int>(blockIdx.z);
@@ -968,7 +968,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
     constexpr uint32_t kTxBytes = 32768u;
     constexpr size_t kSlot1F2Off = 8192u;
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemTmaWsWob128x128x128_S3*>(dyn_smem);
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1231,7 +1231,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     constexpr int M_TILE = 128, N_TILE = 128, K_STEP = 64, N_BLKS = 4, GROUP_M = 8;
     constexpr uint32_t kTxBytes = 16384u;
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemTmaWobZeroWS*>(dyn_smem);
     __nv_bfloat16 (*smC_bf)[128] = reinterpret_cast<__nv_bfloat16 (*)[128]>(sm.smS01);
 
@@ -1481,7 +1481,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     using SmemT = SmemTmaDense<128, 128, 128, STAGES>;
     static_assert(sizeof(SmemT) <= 101376u, "RegCkpt wo_b SMEM exceeds 99 KiB");
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemT*>(dyn_smem);
 
     const int grid_n = static_cast<int>(gridDim.x), grid_m = static_cast<int>(gridDim.y);
@@ -1650,7 +1650,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s
     constexpr int M_TILE = 128, N_TILE = 128, K_STEP = 128, N_BLKS = 4, GROUP_M = 8;
     constexpr uint32_t kTxBytes = 49152u;
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemTmaSharedW1W3_128x128x128_S2*>(dyn_smem);
 
     const int grid_n = static_cast<int>(gridDim.x), grid_m = static_cast<int>(gridDim.y);
@@ -1823,7 +1823,7 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_wq_a_wkv_ker
     constexpr int K_BLKS_STEP = K_STEP / 32;
     constexpr uint32_t kTxBytes = static_cast<uint32_t>(M_TILE * K_STEP + N_TILE * K_STEP);
 
-    extern __shared__ uint8_t dyn_smem[];
+    extern __shared__ __align__(1024) uint8_t dyn_smem[];
     auto& sm = *reinterpret_cast<SmemT*>(dyn_smem);
 
     const int grid_n = static_cast<int>(gridDim.x);

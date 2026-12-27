@@ -1482,7 +1482,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         return check_cuda(cudaPeekAtLastError(), "pp cq qkv_pack", err_out);
     };
 
-    const bool overlap_kv = !is_mode2 && env_flag_with_alias("DS41_PP_P41H_KV_OVERLAP", nullptr, false);
+    const bool a4_8k_opt = ds41::pingpong::env_a4_8k_opt();
+    const bool overlap_kv = !is_mode2 && env_flag_with_alias("DS41_PP_P41H_KV_OVERLAP", nullptr, a4_8k_opt);
     auto run_mb_cqsp64_attn_mhc_router_pack = [&](const MbView& mb, int L, bool skip_act_for_zero_unpack = false) -> bool {
         const LayerWeights& lw = weights_->layer(L);
         const EncCqsp64LayerWeights& enc_lw = enc_cqsp64_layers_[static_cast<size_t>(L)];
@@ -2592,21 +2593,50 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
         bool prev_closed = false;
         if (eng_layer) {
-            // Close previous layer FFN post-update for BOTH A and B before Engram (zero RoCE overlap with Engram!)
-            if (has_prev) {
-                if (!run_mb_prev_ffn_post_and_attn_pre(mbA, L, true, false, /*next_is_engram=*/true) ||
-                    !run_mb_prev_ffn_post_and_attn_pre(mbB, L, true, false, /*next_is_engram=*/true)) {
+            const auto a4_eng_plan = ds41::pingpong::plan_a4_8k_early_mba_release(
+                a4_8k_opt, is_mode2, /*wire_b_valid=*/true, eng_layer, has_prev);
+            if (a4_eng_plan.engram_release_mba_first) {
+                // Opt-in DS41_A4_8K_OPT=1: release mbA early (close mbA + run mbA Engram while mbB's
+                // previous-layer w2_rs drains on comm_stream_), then close mbB + run mbB Engram.
+                if (!run_mb_prev_ffn_post_and_attn_pre(mbA, L, true, false, /*next_is_engram=*/true)) {
                     return false;
                 }
+                {
+                    ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
+                    if (!run_engram_layer(L, slot_ids, token_ids, positions, Ma, d_h4_a_, err_out,
+                                          true, static_cast<int>(mbA.ro_local), Ma_sp)) {
+                        return false;
+                    }
+                }
+                if (!run_mb_prev_ffn_post_and_attn_pre(mbB, L, true, false, /*next_is_engram=*/true)) {
+                    return false;
+                }
+                {
+                    ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
+                    if (!run_engram_layer(L, slot_ids + Ma, token_ids + Ma, positions + Ma, Mb,
+                                          d_h4_a_ + static_cast<size_t>(Ma) * kHcMult * H, err_out,
+                                          true, static_cast<int>(mbB.ro_local), Mb_sp)) {
+                        return false;
+                    }
+                }
                 prev_closed = true;
-            }
-            ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
-            if (!run_engram_layer(L, slot_ids, token_ids, positions, Ma, d_h4_a_, err_out,
-                                  true, static_cast<int>(mbA.ro_local), Ma_sp) ||
-                !run_engram_layer(L, slot_ids + Ma, token_ids + Ma, positions + Ma, Mb,
-                                  d_h4_a_ + static_cast<size_t>(Ma) * kHcMult * H, err_out,
-                                  true, static_cast<int>(mbB.ro_local), Mb_sp)) {
-                return false;
+            } else {
+                // Close previous layer FFN post-update for BOTH A and B before Engram (zero RoCE overlap with Engram!)
+                if (has_prev) {
+                    if (!run_mb_prev_ffn_post_and_attn_pre(mbA, L, true, false, /*next_is_engram=*/true) ||
+                        !run_mb_prev_ffn_post_and_attn_pre(mbB, L, true, false, /*next_is_engram=*/true)) {
+                        return false;
+                    }
+                    prev_closed = true;
+                }
+                ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
+                if (!run_engram_layer(L, slot_ids, token_ids, positions, Ma, d_h4_a_, err_out,
+                                      true, static_cast<int>(mbA.ro_local), Ma_sp) ||
+                    !run_engram_layer(L, slot_ids + Ma, token_ids + Ma, positions + Ma, Mb,
+                                      d_h4_a_ + static_cast<size_t>(Ma) * kHcMult * H, err_out,
+                                      true, static_cast<int>(mbB.ro_local), Mb_sp)) {
+                    return false;
+                }
             }
         }
 
@@ -4002,12 +4032,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 return true;
             };
 
-            // Reserve B0 before draining the last one or two A bands.
+            // Reserve B0 before draining the last one or two A bands (unless DS41_A4_8K_OPT=1 releases
+            // mbA immediately when mbB falls back to non-Direct-MR staged W2).
+            const auto a4_h16_plan = ds41::pingpong::plan_a4_8k_early_mba_release(
+                a4_8k_opt, is_mode2, wire_b.valid, /*eng_layer=*/false, has_prev);
             PendingH16DmrDrain pending_a_drain{};
+            PendingH16DmrDrain* a_defer_ptr = a4_h16_plan.h16_immediate_mba_drain ? nullptr : &pending_a_drain;
             int h16_decoupled_global_bd = 0;
             bool h16_a_rs_done = false;
             if (!run_hybrid_w2_half(mbA, d_expert_offs_, d_expert_mid_, 0, 0, h16_sh_a_precomputed,
-                                    h16_a_rs_done, nullptr, &pending_a_drain, &h16_decoupled_global_bd)) {
+                                    h16_a_rs_done, nullptr, a_defer_ptr, &h16_decoupled_global_bd)) {
                 return false;
             }
             if (!h16_a_rs_done) {

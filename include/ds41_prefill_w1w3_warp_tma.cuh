@@ -216,6 +216,29 @@ __global__ void rt_moe_pack_csr_scatter_ab_kernel(
     }
 }
 
+// Bug #39 helper: validate all 6 expert IDs of a packed MoE row are in [0, kNumRoutedExperts)
+// and pairwise distinct; on ring fault (stale/corrupt/zeroed row), substitute `{0..5}` with zero weight
+// so W2's 6-part arrival counter always completes instead of spinning forever.
+__device__ __forceinline__ int p16a_sanitize_row_eid(
+    const int32_t* __restrict__ ep, int slot, bool& row_ok
+) {
+    int32_t e[ds41::kTopK];
+    row_ok = true;
+    #pragma unroll
+    for (int a = 0; a < ds41::kTopK; ++a) {
+        e[a] = __ldg(ep + a);
+        if (e[a] < 0 || e[a] >= ds41::kNumRoutedExperts) row_ok = false;
+    }
+    #pragma unroll
+    for (int a = 0; a < ds41::kTopK; ++a) {
+        #pragma unroll
+        for (int b = a + 1; b < ds41::kTopK; ++b) {
+            if (e[a] == e[b]) row_ok = false;
+        }
+    }
+    return row_ok ? e[slot] : slot;
+}
+
 // Pass 21B: Zero-Unpack Direct `moe_ag_buf` Partitioned [A | B] CSR Histogram & Scatter!
 // Reads `eids` (`+5280`) and `rw` (`+5304`) directly from packed `moe_ag_buf [M, 5328]`
 // with exact 0-ULP bit-identical block partitioning and scatter order.
@@ -246,8 +269,9 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_a + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_a[e], 1);
+        bool row_ok = true;
+        const int e = p16a_sanitize_row_eid(ep, slot, row_ok);
+        atomicAdd(&sm_a[e], 1);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -257,8 +281,9 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_b + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_b[e], 1);
+        bool row_ok = true;
+        const int e = p16a_sanitize_row_eid(ep, slot, row_ok);
+        atomicAdd(&sm_b[e], 1);
     }
     __syncthreads();
 
@@ -301,14 +326,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const uint8_t* row_p = ag_a + static_cast<size_t>(tok) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_a[e], 1);
-            expert_rows[dst] = tok;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool row_ok = true;
+        const int e = p16a_sanitize_row_eid(reinterpret_cast<const int32_t*>(row_p + eids_off), slot, row_ok);
+        const int dst = atomicAdd(&sm_cur_a[e], 1);
+        expert_rows[dst] = tok;
+        pair_rw[dst] = row_ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -318,14 +342,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok_b = i / ds41::kTopK;
         const int slot = i - tok_b * ds41::kTopK;
         const uint8_t* row_p = ag_b + static_cast<size_t>(tok_b) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_b[e], 1);
-            expert_rows[dst] = tok_offset_b + tok_b;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool row_ok = true;
+        const int e = p16a_sanitize_row_eid(reinterpret_cast<const int32_t*>(row_p + eids_off), slot, row_ok);
+        const int dst = atomicAdd(&sm_cur_b[e], 1);
+        expert_rows[dst] = tok_offset_b + tok_b;
+        pair_rw[dst] = row_ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 }
 
@@ -361,8 +384,9 @@ __global__ void rt_moe_pack_csr_hist_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
-            const int e = __ldg(ep + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_cnt[h][e], 1);
+            bool row_ok = true;
+            const int e = p16a_sanitize_row_eid(ep, slot, row_ok);
+            atomicAdd(&sm_cnt[h][e], 1);
         }
     };
     count_half(0, ag_a1, n_pairs_a1);
@@ -416,13 +440,12 @@ __global__ void rt_moe_pack_csr_scatter_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const uint8_t* row_p = ag + static_cast<size_t>(tok) * row_bytes;
-            const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) {
-                const int dst = atomicAdd(&sm_cur[h][e], 1);
-                expert_rows[dst] = tok_off + tok;
-                pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-                if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-            }
+            bool row_ok = true;
+            const int e = p16a_sanitize_row_eid(reinterpret_cast<const int32_t*>(row_p + eids_off), slot, row_ok);
+            const int dst = atomicAdd(&sm_cur[h][e], 1);
+            expert_rows[dst] = tok_off + tok;
+            pair_rw[dst] = row_ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
         }
     };
     scatter_half(0, ag_a1, n_pairs_a1, tok_off_a1);

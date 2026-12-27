@@ -719,6 +719,7 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
             for (int off = 8; off > 0; off >>= 1) {
                 tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, off);
             }
+            __syncwarp();
             if (j == 0) {
                 sm_sum[h] = fmaf(sm_sum[h], exp_old, tsum);
                 sm_max[h] = new_max;

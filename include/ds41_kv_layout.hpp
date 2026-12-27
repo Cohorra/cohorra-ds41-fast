@@ -69,9 +69,15 @@ namespace ds41::kv_layout {
 
 inline constexpr int   kMaxForkBranches        = c1::TreeBudget::max_forks;
 inline constexpr int   kKvPageTokens           = 64;
-inline constexpr int   kMaxSpecK               = 8;    // Max draft tokens K per decode step (DS41_SPEC_K in 1..8)
-inline constexpr int   kMaxSpecSnapRing        = kMaxSpecK + 1; // 9 ring slots snapshotted per slot before verify
-inline constexpr int   kMaxSpecEvenSlots       = 8;    // Up to 8 even positions recorded per verify pass
+inline constexpr int   kMaxNeuralSpecK         = 8;    // Max neural/DSpark/BlockVerify/OCO/HFD draft K per slot
+inline constexpr int   kMaxTotalSpecK          = 32;   // Max total draft K per slot (neural + wide PLD / template)
+inline constexpr int   kMaxSpecK               = kMaxNeuralSpecK; // Backward-compatible neural/DSpark cap alias
+inline constexpr int   kMaxSpecSnapRing        = kMaxNeuralSpecK + 1; // 9 (legacy/C1-pipe alias)
+inline constexpr int   kMaxTotalSpecSnapRing   = kMaxTotalSpecK + 1;  // 33 ring slots for max single-slot K_total=32
+inline constexpr int   kMaxSpecSnapRows        = kMaxVerifyRows;      // 192 flat verify rows for SWA snapshot (-15.00 MiB/rank @ 64 slots)
+inline constexpr int   kMaxSpecEvenSlots       = 8;    // Legacy/C1-pipe per-slot even-carry count
+inline constexpr int   kMaxSpecEvenPerSlot     = (kMaxTotalSpecSnapRing + 1) / 2; // 17 even slots for K_total=32
+inline constexpr int   kMaxSpecEvenTotal       = (kMaxVerifyRows / 2) + kMaxSlots; // 160 flat even-carry rows (-4.125 MiB/rank @ 64 slots)
 
 DS41_KV_INLINE void store_index_lane(longctx::PackedIndexPage& page, int row, int d,
                                      uint32_t nib, uint32_t odd, uint8_t sc) {
@@ -143,7 +149,7 @@ struct KvPoolLayout {
 
     constexpr size_t bytes() const noexcept {
         return win + comp + comp_fp4 + idx + idx_packed + tables +
-               4 * carry + 2 * carry_pos + snap_win + 2 * slot_int +
+               4 * carry + 2 * carry_pos + snap_win + 3 * slot_int +
                2 * spec_even + spec_even_pos;
     }
 };
@@ -157,14 +163,21 @@ constexpr KvPoolLayout kv_pool_layout(size_t slots, size_t tokens, size_t layers
     const size_t carry = slots * 3 * kHeadDim * sizeof(float);
     const size_t pos = slots * 3 * sizeof(int32_t);
     const size_t row = slots * layers * kHeadDim * sizeof(uint16_t);
+    // Flat batch-row SWA snapshot [num_layers, kMaxSpecSnapRows (192), kHeadDim] BF16
+    // and flat even-carry snapshot [3, kMaxSpecEvenTotal (160), kHeadDim] FP32:
+    // supports arbitrary per-slot K_slot <= 32 up to sum(K_slot + 1) <= 192 while
+    // saving -19.13 MiB/rank GPU VRAM at 64 slots!
+    const size_t flat_snap_win = static_cast<size_t>(kMaxSpecSnapRows) * layers * kHeadDim * sizeof(uint16_t);
+    const size_t flat_spec_even = static_cast<size_t>(kMaxSpecEvenTotal) * 3 * kHeadDim * sizeof(float);
+    const size_t flat_spec_even_pos = static_cast<size_t>(kMaxSpecEvenTotal) * 3 * sizeof(int32_t);
     return {pages, per_slot, row * kSwaWindow,
             packed_only ? 0 : entries * kHeadDim * sizeof(uint16_t),
             entries * kKvEntryBytes,
             packed_only ? 0 : entries * kIndexHeadDim * sizeof(uint16_t),
             static_cast<size_t>(pages) * sizeof(longctx::PackedIndexPage),
             slots * kNumKvSources * per_slot * sizeof(int32_t),
-            carry, pos, row * kMaxSpecSnapRing, slots * sizeof(int32_t),
-            carry * kMaxSpecEvenSlots, pos * kMaxSpecEvenSlots};
+            carry, pos, flat_snap_win, slots * sizeof(int32_t),
+            flat_spec_even, flat_spec_even_pos};
 }
 
 // Check effective (default-resolved) config before int conversion and CUDA

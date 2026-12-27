@@ -38,12 +38,12 @@ bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
         d_l20_ckpt_ = nullptr;
         return false;
     }
-    l20_store_.init(cfg_.max_slots, bytes, l20::step_from_env(), weights_->world_size());
+    l20_store_.init(cfg_.max_slots, bytes, l20::step_from_env(), weights_->world_size(), l20::early_pos_from_env());
     return true;
 }
 
 uint64_t Ds41Tp4Runtime::l20_ckpt_startup_tag() const noexcept {
-    return ds41::l20_ckpt::startup_tag(l20_store_.ready(), l20_store_.step(), l20_store_.capacity());
+    return ds41::l20_ckpt::startup_tag(l20_store_.ready(), l20_store_.step(), l20_store_.capacity(), l20_store_.early_pos());
 }
 
 ds41::l20_ckpt::Meta Ds41Tp4Runtime::l20_ckpt_meta(int slot_id) const {

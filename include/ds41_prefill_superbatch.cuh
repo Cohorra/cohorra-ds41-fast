@@ -1133,10 +1133,14 @@ inline cudaError_t prewarm_superbatch_cublaslt(
     auto* ctx = st.get_stream_ctx(stream);
     if (!ctx) return cudaPeekAtLastError();
 
-    // Pre-size sfa_buf for max_M x K=5120 so zero allocations occur during live prefill
+    // Pre-size sfa_buf for max_M x max_K (at least 5120) so zero allocations or OOB occur during prewarm/prefill
     {
+        int max_k = 5120;
+        for (size_t i = 0; i < num_entries; ++i) {
+            if (entries[i].K > max_k) max_k = entries[i].K;
+        }
         const int m_pad = ((max_M + 127) / 128) * 128;
-        const int k_tiles = ((5120 >> 5) + 3) / 4;
+        const int k_tiles = ((max_k >> 5) + 3) / 4;
         if (!st.ensure_sfa_buf(*ctx, static_cast<size_t>(m_pad) * static_cast<size_t>(k_tiles) * 4u)) {
             return cudaPeekAtLastError();
         }

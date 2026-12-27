@@ -30,7 +30,11 @@ namespace prefill_p24a {
 inline constexpr int kDefaultP24aL2PinMb     = 13;
 inline constexpr int kMaxP24aL2PinMb         = 18;
 inline constexpr int kP24aFusedSharedK       = 576; // TP4 sharded shared_w2 K = kMoeInterPerRank
-inline constexpr uint32_t kP24aRingSlots     = 3u;  // Matches ds41::comm::kGpuDirectRingSlots
+inline constexpr uint32_t kP24aRingSlotMin   = 3u;  // Lower bound compatible with RING_SLOTS=3..8
+#ifndef DS41_GPU_DIRECT_RING_SLOTS
+#define DS41_GPU_DIRECT_RING_SLOTS 5u
+#endif
+inline constexpr uint32_t kP24aRingSlots     = static_cast<uint32_t>(DS41_GPU_DIRECT_RING_SLOTS); // Matches ds41::comm::kGpuDirectRingSlots
 inline constexpr uint32_t kP24aRingSlotLimit = 8u;  // Upper bound compatible with WH-1 DS41_RING_SLOTS=3..8
 
 // ============================================================================
@@ -314,9 +318,14 @@ inline bool verify_p24a_early_reserve_schedule(
     if (num_bands < 2 || gpu_seq_start < initial_seq) return false;
 
     uint64_t gpu_seq = gpu_seq_start;
-    int desc_owner[kP24aRingSlots] = {-1, -1, -1};
-    uint64_t desc_seq[kP24aRingSlots] = {0ull, 0ull, 0ull};
-    uint32_t desc_sidx[kP24aRingSlots] = {0u, 0u, 0u};
+    int desc_owner[kP24aRingSlots];
+    uint64_t desc_seq[kP24aRingSlots];
+    uint32_t desc_sidx[kP24aRingSlots];
+    for (uint32_t j = 0u; j < kP24aRingSlots; ++j) {
+        desc_owner[j] = -1;
+        desc_seq[j]   = 0ull;
+        desc_sidx[j]  = 0u;
+    }
 
     auto do_reserve = [&](int bd, uint64_t seq_off) noexcept -> bool {
         if (bd < 0 || bd >= num_bands) return false;
@@ -355,8 +364,11 @@ inline bool verify_p24a_early_reserve_schedule(
             if (!do_reserve(bd + 2, 2ull)) return false;
         }
     }
-    return (gpu_seq == gpu_seq_start + static_cast<uint64_t>(num_bands)) &&
-           desc_owner[0] == -1 && desc_owner[1] == -1 && desc_owner[2] == -1;
+    if (gpu_seq != gpu_seq_start + static_cast<uint64_t>(num_bands)) return false;
+    for (uint32_t j = 0u; j < kP24aRingSlots; ++j) {
+        if (desc_owner[j] != -1) return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -385,7 +397,7 @@ inline bool can_use_w2_decoupled_tx_split_ab(
     uint32_t ring_slots
 ) noexcept {
     if (decoupled_mode <= 0 || resw2 || !has_decoupled_hooks) return false;
-    if (ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) return false;
+    if (ring_slots < kP24aRingSlotMin || ring_slots > kP24aRingSlotLimit) return false;
     if (!a_valid || !b_valid) return false;
     if (a_num_bands < 2 || b_num_bands < 2) return false;
     if (a_q_bytes <= negotiated_pairwise_min_bytes ||
@@ -407,7 +419,7 @@ inline bool can_use_w2_decoupled_tx_unified(
     uint32_t ring_slots
 ) noexcept {
     if (!unified_enabled || decoupled_mode <= 0 || resw2 || !has_decoupled_hooks) return false;
-    if (ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) return false;
+    if (ring_slots < kP24aRingSlotMin || ring_slots > kP24aRingSlotLimit) return false;
     if (!plan_valid || num_bands < 2) return false;
     if (q_bytes <= negotiated_pairwise_min_bytes) return false;
     return true;
@@ -421,7 +433,7 @@ inline bool can_use_w2_decoupled_tx(
     uint32_t ring_slots = kP24aRingSlots
 ) noexcept {
     return decoupled_enabled && dmr_lag1 && has_decoupled_hooks &&
-           (num_bands >= 2) && (ring_slots >= kP24aRingSlots) && (ring_slots <= kP24aRingSlotLimit);
+           (num_bands >= 2) && (ring_slots >= kP24aRingSlotMin) && (ring_slots <= kP24aRingSlotLimit);
 }
 
 // Verify that running Split-AB (`bands_a` + `bands_b`) with decoupled `stream_`
@@ -440,7 +452,7 @@ inline bool verify_w2_decoupled_tx_schedule(
     bool late_rx_fence = false
 ) noexcept {
     if (bands_a < 2 || bands_b < 2 || bands_a > 1024 || bands_b > 1024 ||
-        ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) {
+        ring_slots < kP24aRingSlotMin || ring_slots > kP24aRingSlotLimit) {
         return false;
     }
     const uint32_t total = static_cast<uint32_t>(bands_a) + static_cast<uint32_t>(bands_b);
@@ -551,7 +563,7 @@ inline bool verify_w2_decoupled_tx_unified_schedule(
     bool late_rx_fence = false
 ) noexcept {
     if (num_bands < 2 || num_bands > 1024 ||
-        ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) {
+        ring_slots < kP24aRingSlotMin || ring_slots > kP24aRingSlotLimit) {
         return false;
     }
     const uint32_t total = static_cast<uint32_t>(num_bands);

@@ -80,6 +80,8 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
                        static_cast<uint64_t>(pool.num_layers()), static_cast<uint64_t>(pool.packed_only() ? 1 : 0),
                        static_cast<uint64_t>(engine->cfg.rank), static_cast<uint64_t>(engine->cfg.world_size),
                        static_cast<uint64_t>(engine->max_prefill_chunk), static_cast<uint64_t>(engine->vision_enabled ? 1 : 0),
+                       static_cast<uint64_t>(engine->prefill_tail_balance ? 1 : 0),
+                       static_cast<uint64_t>(ds41::comm::kGpuDirectRingSlots),
                        engine->startup_digest, engine->cache_namespace_id,
                        engine->tp4_runtime.dspark_override_digest_u64()}) u64(v);
     for (int r : ds41::kKvCompressRatios) u64(static_cast<uint64_t>(r));
@@ -170,7 +172,15 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
             }
             tier->seen.resize(engine->cfg.max_slots);
         }
-        tier->reader.start(store, tier->staging, tier->cfg.read_threads);
+        tier->reader.start(store, tier->staging, tier->cfg.read_threads, []() {
+#ifdef __linux__
+            // Stay off the performance cores (5-9, 15-19) that decode and Engram use.
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : {0, 1, 2, 3, 4, 10, 11, 12, 13, 14}) CPU_SET(c, &cs);
+            if (std::thread::hardware_concurrency() == 20u) (void)sched_setaffinity(0, sizeof(cs), &cs);
+#endif
+        });
         tier->writer.start(store, tier->cfg, tier->staging + nvk::Reader::kStagingBytes,
                            [dev]() {
                                (void)cudaSetDevice(dev);
@@ -539,6 +549,8 @@ inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     if (now < t.next_tick) return true;
     t.next_tick = now + std::chrono::milliseconds(250);
     if (!nvme_kv_expire_locked(engine)) return false;
+    // Never launch new NVMe-KV spill jobs during active inference when busy_write_mbps <= 0.
+    if (!engine->reqs.empty() && t.cfg.busy_write_mbps <= 0.0) return true;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
 }
 
@@ -711,6 +723,10 @@ inline bool nvme_kv_apply_restore_locked(
             }
             return true;
         }, &err);
+    if (t.reader.dead() && err != "reader is off") {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a read did not end within DS41_NVME_KV_DEADLINE_MS=%lld: nothing is read from this file until the next start\n",
+                     engine->cfg.rank, static_cast<long long>(t.cfg.deadline_ms));
+    }
     const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
     if (!synced) mark_sync_failed();
     if (!ok || !synced) return fail(ok ? "device copy" : err);
@@ -740,6 +756,12 @@ inline bool nvme_kv_apply_restore_locked(
     }
     pool.set_slot_seq_len(c.slot, m.len);
     engine->slot_history[s] = std::move(tokens);
+    if (engine->use_tp4_runtime && engine->tp4_runtime.dspark_vocab_prune_ready() &&
+        !engine->slot_history[s].empty()) {
+        engine->tp4_runtime.stage_dspark_vocab_prune_tokens(
+            engine->slot_history[s].data(),
+            static_cast<int>(engine->slot_history[s].size()));
+    }
     trim_idle_ckpt_buffers_locked(engine);
     clear_slot_checkpoints_locked(engine, c.slot);
     if (m.ckpt_len > 0) engine->slot_checkpoints[s][0] = std::move(snap);
@@ -794,7 +816,18 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
             }
             return reset_slot_local_fenced_locked(engine, c.slot);
         });
-    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed) {
+    // One more vote after a failed restore. Rank 0 cannot see the reader of another rank, and each new attempt with a dead
+    // one would cost a good record.
+    bool readers_ok = true, reader_vote_ok = true;
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kRolledBack) { // the same on every rank
+        reader_vote_ok = engine->tp4_runtime.vote_all_ranks(engine->nvme_kv && !engine->nvme_kv->reader.dead(), &readers_ok);
+    }
+    if (reader_vote_ok && !readers_ok && engine->nvme_kv && !engine->nvme_kv->restores_off) {
+        engine->nvme_kv->restores_off = true;
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a rank cannot read its stored conversations any more: no restores until the next start\n",
+                     engine->cfg.rank);
+    }
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed || !reader_vote_ok) {
         if (stream_sync_failed && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             engine->tp4_runtime.mark_teardown_quarantined();
         }
@@ -819,7 +852,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
                                          uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
-    if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
     if (!nvme_kv_expire_locked(engine)) return false; // an expired record is never a candidate
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;

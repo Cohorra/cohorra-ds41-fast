@@ -209,7 +209,7 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     constexpr uint32_t kTxBytes = 2u * N_TILE * (kPipeK / 2);
     const int tid = static_cast<int>(threadIdx.x);
 
-    extern __shared__ __align__(128) uint8_t sm_raw[];
+    extern __shared__ __align__(1024) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<SmemW1W3Pipe*>(sm_raw);
     if (tid == 0) {
         for (int s = 0; s < NS; ++s) {

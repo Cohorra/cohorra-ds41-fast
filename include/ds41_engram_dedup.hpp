@@ -28,10 +28,21 @@
 namespace ds41::engram_dedup_p24d {
 
 // Largest Engram block: a rank's quarter of the 9,216-row half of a 16K prefill chunk.
-inline constexpr int kMaxEngramDedupChunk = 2304;
-inline constexpr int kHashTableCap        = 4096; // Power of 2; at most 9/16 full
+inline constexpr int kMaxEngramDedupChunk  = 2304;
+inline constexpr int kHashTableCap         = 4096; // Power of 2; at most 9/16 full
 static_assert(kHashTableCap * 9 >= kMaxEngramDedupChunk * 16);
-inline constexpr int kHashTableMask       = kHashTableCap - 1;
+inline constexpr int kHashTableMask        = kHashTableCap - 1;
+inline constexpr int kBinvCublasBoundaryM  = 1024; // BINV=1 cuBLASLt threshold (M > 1024)
+inline constexpr int kBinvCublasPadM       = 1025; // Smallest M > 1024 staying on BINV=1 cuBLASLt
+
+// Opt-in 8K prefill overlap switch (`DS41_A4_8K_OPT`, default OFF = 0).
+inline constexpr bool parse_a4_8k_opt(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_a4_8k_opt() noexcept {
+    static const bool on = parse_a4_8k_opt(std::getenv("DS41_A4_8K_OPT"));
+    return on;
+}
 
 inline int parse_env_tristate(const char* v) noexcept {
     if (!v || v[0] == '\0') return -1;
@@ -86,8 +97,9 @@ struct Slot4Gram {
 // `[proj_start, proj_start + proj_m)` within full batch `[0, M_total)`.
 //
 // `preserve_binv_cublas_boundary`: when true, if `orig_m > 1024` and `unique_m <= 1024`
-// under `binv_mode == 1 && cublaslt_enabled`, we skip dedup (or caller enforces
-// identical kernel class) so K-reduction order stays 0-ULP identical to non-deduped!
+// under `binv_mode == 1 && cublaslt_enabled`, we skip dedup unless `pad_binv_cublas_boundary`
+// is set (DS41_A4_8K_OPT=1), in which case we pad `unique_src` to `kBinvCublasPadM` (1025)
+// using `unique_src[0]` and re-check profitability so cuBLASLt (`M > 1024`) stays bit-exact.
 inline void build_exact_4gram_dedup_plan(
     const int32_t* h_slot_ids,
     const int32_t* h_token_ids,
@@ -99,7 +111,8 @@ inline void build_exact_4gram_dedup_plan(
     bool preserve_binv_cublas_boundary,
     EngramDedupPlan& out,
     const EngramDedupConfig& cfg = EngramDedupConfig{},
-    bool mask_vision_boundary = false
+    bool mask_vision_boundary = false,
+    bool pad_binv_cublas_boundary = false
 ) noexcept {
     out.active   = false;
     out.orig_m   = proj_m;
@@ -178,7 +191,18 @@ inline void build_exact_4gram_dedup_plan(
     if (u_cnt * 100 > proj_m * cfg.max_unique_pct) return;
 
     // Preserve kernel selection boundary for strict 0-ULP batch invariance when requested.
-    if (preserve_binv_cublas_boundary && proj_m > 1024 && u_cnt <= 1024) return;
+    if (preserve_binv_cublas_boundary && proj_m > kBinvCublasBoundaryM && u_cnt <= kBinvCublasBoundaryM) {
+        if (!pad_binv_cublas_boundary || u_cnt <= 0 || kBinvCublasPadM > kMaxEngramDedupChunk) return;
+        const int pad_m = kBinvCublasPadM;
+        const int saved_pad = proj_m - pad_m;
+        if (saved_pad < cfg.min_saved_rows) return;
+        if (pad_m * 100 > proj_m * cfg.max_unique_pct) return;
+        const int32_t pad_src = out.unique_src[0];
+        for (int u = u_cnt; u < pad_m; ++u) {
+            out.unique_src[u] = pad_src;
+        }
+        out.unique_m = pad_m;
+    }
 
     out.active = true;
 }

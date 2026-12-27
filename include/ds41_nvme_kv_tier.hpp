@@ -195,13 +195,20 @@ private:
 };
 
 // ---------------------------------------------------------------------------- writer thread
+// What SpillJob::read reports; `true` and `false` stand for kDone and kFailed.
+struct CopyResult {
+    enum Kind : uint8_t { kFailed, kDone, kBusy } kind; // kBusy: nothing was copied, the engine needs the drive now
+    constexpr CopyResult(bool ok) noexcept : kind(ok ? kDone : kFailed) {}
+    constexpr CopyResult(Kind k) noexcept : kind(k) {}
+};
 struct SpillJob {
     Record rec;
     int32_t slot = -1;
     std::vector<uint64_t> supersede; // dropped once this record is published
     // Copies stream bytes [off, off + n) to dst and returns when they have landed. Runs on the
-    // tier thread, never after cancel_slot(slot) returned.
-    std::function<bool(uint64_t off, size_t n, uint8_t* dst)> read;
+    // tier thread, never after cancel_slot(slot) returned. It must not wait for the engine, which may be waiting
+    // in cancel_slot: it returns kBusy and is called again later.
+    std::function<CopyResult(uint64_t off, size_t n, uint8_t* dst)> read;
 };
 
 // Shared with the threads, so a thread stuck in a disk syscall can be left behind safely.
@@ -428,10 +435,35 @@ private:
         }
     }
 
+    // Block before fdatasync / GPU copy whenever paused or busy with busy_write_mbps <= 0.
+    static bool wait_unheld(State& s, const bool& abort) {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(s.mu);
+            if (abort || s.is_gpu_faulted()) return false;
+            const bool fast = s.fast.load();
+            const bool busy = now_ns() - s.activity_ns.load(std::memory_order_relaxed) < 200000000LL;
+            const bool hold = s.paused.load() || (busy && !fast && s.cfg.busy_write_mbps <= 0);
+            if (!hold) return true;
+            s.cv.wait_until(lk, Clock::now() + std::chrono::milliseconds(20));
+        }
+    }
+
+    // A block could not be copied yet: wait without copy_mu, at most 20 ms and as long as writes are held back.
+    // False = the job was cancelled (cancel_slot, stop) or the GPU is lost; both end the wait at once.
+    static bool wait_busy(State& s) {
+        std::unique_lock<std::mutex> lk(s.mu);
+        const auto gone = [&] { return s.cancel_cur || s.is_gpu_faulted(); };
+        do {
+            if (s.cv.wait_for(lk, std::chrono::milliseconds(20), gone)) return false;
+        } while (s.paused.load());
+        return true;
+    }
+
     static End write_job(State& s, SpillJob& j, bool& published, bool& released) {
         published = false;
         released = false;
         if (s.is_gpu_faulted()) return End::kFailed;
+        if (!wait_unheld(s, s.cancel_cur)) return s.is_gpu_faulted() ? End::kFailed : End::kCancelled;
         auto crash = [&](const char* stage, uint32_t b) { return s.crash && !s.crash(stage, b); };
         size_t cleared = 0;
         if (!s.store->flush_clears(&cleared)) return End::kFailed;
@@ -444,15 +476,20 @@ private:
         auto due = Clock::now();
         for (uint32_t b = 0; b < r.m.n_blocks; ++b) {
             if (s.is_gpu_faulted()) return End::kFailed;
+            if (!wait_unheld(s, s.cancel_cur)) return s.is_gpu_faulted() ? End::kFailed : End::kCancelled;
             const uint64_t off = static_cast<uint64_t>(b) * kBlockBytes;
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kBlockBytes, r.m.payload_bytes - off));
-            {
-                std::lock_guard<std::mutex> copy(s.copy_mu);
-                if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
-                if (s.is_gpu_faulted()) return End::kFailed;
-                if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
-                if (!j.read(off, n, s.staging)) return End::kFailed;
-                if (s.is_gpu_faulted()) return End::kFailed;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> copy(s.copy_mu);
+                    if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
+                    if (s.is_gpu_faulted()) return End::kFailed;
+                    if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
+                    const CopyResult got = j.read(off, n, s.staging);
+                    if (got.kind == CopyResult::kFailed || s.is_gpu_faulted()) return End::kFailed;
+                    if (got.kind == CopyResult::kDone) break;
+                }
+                if (!wait_busy(s)) return s.is_gpu_faulted() ? End::kFailed : End::kCancelled;
             }
             r.crc[b] = block_crc(s.staging);
             if (crash("data", b)) return End::kCrashed;
@@ -699,7 +736,8 @@ public:
     static constexpr size_t kStagingBytes = 2u * kWindow * kBlockBytes;
 
     // staging: kStagingBytes, 4 KiB aligned; must outlive the reader, and forever once dead().
-    void start(std::shared_ptr<Store> store, uint8_t* staging, int threads) {
+    void start(std::shared_ptr<Store> store, uint8_t* staging, int threads,
+               std::function<void()> thread_init = {}) {
         auto st = std::make_shared<State>();
         st->store = std::move(store);
         const int n = std::max(1, threads);
@@ -707,7 +745,8 @@ public:
         started.reserve(static_cast<size_t>(n));
         try {
             for (int i = 0; i < n; ++i) {
-                started.emplace_back([s = st] {
+                started.emplace_back([s = st, init = thread_init] {
+                    if (init) { try { init(); } catch (...) {} }
                     try { run(*s); } catch (...) {}
                     ++s->exited;
                 });
