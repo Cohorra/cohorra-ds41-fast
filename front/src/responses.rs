@@ -1136,7 +1136,7 @@ fn submit_error(rc: i32) -> String {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
         }
         ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
-            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), "Engine busy or admission rejected")
+            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), crate::refused_text(rc, "Engine busy or admission rejected"))
         }
         _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
     }
@@ -1333,6 +1333,9 @@ fn create<B: EngineBackend>(
     let has_tools = crate::request_has_tools_enabled(&request.chat);
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
     let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
+    // Refresh cached_tokens after generation: requests held under DS41_PREFIX_INFLIGHT_SHARE
+    // learn their reused prefix only once the leader completes prefill.
+    usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
     // Stop the engine before storing: an early stop leaves the request running.
     drop(stream);
     let status = match result {

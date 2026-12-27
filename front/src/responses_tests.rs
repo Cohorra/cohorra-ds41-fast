@@ -811,3 +811,82 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
         }
     }
 }
+
+#[test]
+fn responses_reports_post_hold_cached_tokens_on_completion() {
+    struct HeldBackend {
+        batches: Mutex<Vec<Vec<StepResult>>>,
+        post_hold_cached: u32,
+    }
+    impl EngineBackend for HeldBackend {
+        fn max_model_len(&self) -> usize { 4096 }
+        fn submit_request<'a>(&'a self, _params: &ffi::Ds41ReqParams, prompt_ids: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+            let batches = self.batches.lock().unwrap().remove(0);
+            let live = Arc::new(crate::LivePrefix::new(Some(ffi::Ds41PrefixInfo {
+                kind: 0,
+                reused_tokens: 0,
+                prompt_tokens: prompt_ids.len() as u32,
+                reserved: 0,
+            })));
+            let live_bg = Arc::clone(&live);
+            let post_hold = ffi::Ds41PrefixInfo {
+                kind: 3,
+                reused_tokens: self.post_hold_cached,
+                prompt_tokens: prompt_ids.len() as u32,
+                reserved: 0,
+            };
+            let (tx, rx) = mpsc::sync_channel(batches.len().max(1) + 1);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                live_bg.set(post_hold);
+                for b in batches {
+                    let _ = tx.send(b);
+                }
+            });
+            Ok(StepRecv::ScriptedLive { rx, finished: false, prefix: live })
+        }
+        fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+    }
+
+    let make_run = || {
+        let mut ids = encode("Done.");
+        ids.push(crate::EOS_TOKEN_ID);
+        let recs: Vec<_> = ids.iter().enumerate().map(|(i, &id)| ffi::Ds41StepToken {
+            request_id: 1,
+            token_id: id,
+            is_finished: u8::from(i + 1 == ids.len()),
+            finish_reason: if i + 1 == ids.len() { 1 } else { 0 },
+            from_sam: 0,
+            reserved: 0,
+        }).collect();
+        vec![Ok(StepBatch::from_slice(&recs))]
+    };
+
+    let b = HeldBackend {
+        batches: Mutex::new(vec![make_run(), make_run()]),
+        post_hold_cached: 6,
+    };
+    let st = new_store();
+    // Streaming: response.completed must report post-hold cached_tokens = 6.
+    let req_sse = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{{\"input\":\"hi there\",\"stream\":true}}");
+    let mut out_sse = Vec::new();
+    assert!(serve(&b, tokenizer(), &st, false, req_sse, &mut out_sse, &|| false).is_none());
+    let raw_sse = String::from_utf8(out_sse).unwrap();
+    let (_, frames) = raw_sse.split_once("\r\n\r\n").unwrap();
+    let completed_data = frames
+        .split_terminator("\n\n")
+        .filter_map(|f| f.strip_prefix("event: response.completed\ndata: "))
+        .next()
+        .expect("response.completed frame");
+    let completed = parse_json(completed_data).unwrap();
+    let resp_obj = completed.get("response").unwrap();
+    assert_eq!(num(resp_obj.get("usage").unwrap(), &["input_tokens_details", "cached_tokens"]), 6);
+
+    // Non-streaming: response JSON must report post-hold cached_tokens = 6.
+    let req_json = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{{\"input\":\"hi there\"}}");
+    let mut out_json = Vec::new();
+    assert!(serve(&b, tokenizer(), &st, false, req_json, &mut out_json, &|| false).is_none());
+    let raw_json = String::from_utf8(out_json).unwrap();
+    let plain = parse_json(raw_json.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(num(plain.get("usage").unwrap(), &["input_tokens_details", "cached_tokens"]), 6);
+}

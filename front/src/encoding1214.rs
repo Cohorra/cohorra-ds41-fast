@@ -4,6 +4,7 @@
 //! alongside anti-injection `special_spans`, 8 grounding tokens, and image blocks in `tool_result`.
 
 use crate::dsml_parser::ToolCall;
+use std::collections::HashMap;
 
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
 pub const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
@@ -54,24 +55,22 @@ impl EncodedPrompt {
     pub fn push_assistant_content(&mut self, s: &str) {
         let base = self.text.len();
         self.text.push_str(s);
+        let bytes = s.as_bytes();
         let mut cursor = 0usize;
-        while cursor < s.len() {
-            let mut best: Option<(usize, usize)> = None;
-            for &gtok in &GROUNDING_TOKENS {
-                if let Some(pos) = s[cursor..].find(gtok) {
-                    let abs = cursor + pos;
-                    if best.map_or(true, |(b_pos, _)| abs < b_pos) {
-                        best = Some((abs, abs + gtok.len()));
-                    }
+        // Single-pass `<`-indexed O(N) scanner (replaces O(N^2) rescan per grounding hit).
+        // All 8 GROUNDING_TOKENS start with "<｜" (0x3C, 0xEF, 0xBD, 0x9C) and are prefix-free.
+        while let Some(rel) = s[cursor..].find('<') {
+            let pos = cursor + rel;
+            if bytes.get(pos + 1..pos + 4) == Some(&[0xEF, 0xBD, 0x9C]) {
+                let tail = &s[pos..];
+                if let Some(&gtok) = GROUNDING_TOKENS.iter().find(|&&g| tail.starts_with(g)) {
+                    let end = pos + gtok.len();
+                    self.special_spans.push((base + pos, base + end));
+                    cursor = end;
+                    continue;
                 }
             }
-            match best {
-                Some((st, en)) => {
-                    self.special_spans.push((base + st, base + en));
-                    cursor = en;
-                }
-                None => break,
-            }
+            cursor = pos + 1;
         }
     }
 
@@ -215,15 +214,24 @@ pub fn normalize_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             let at: Vec<usize> = (0..m.blocks.len())
                 .filter(|&i| matches!(m.blocks[i], ContentBlock::ToolResult { .. }))
                 .collect();
-            let mut results: Vec<ContentBlock> = at.iter().map(|&i| m.blocks[i].clone()).collect();
-            results.sort_by_key(|b| match b {
-                ContentBlock::ToolResult { id, .. } if !id.is_empty() => {
-                    call_ids.iter().rposition(|c| c == id).unwrap_or(0)
+            if !at.is_empty() {
+                // O(C) last-index lookup matching `rposition` semantics for duplicate IDs.
+                let mut call_pos: HashMap<&str, usize> = HashMap::with_capacity(call_ids.len());
+                for (idx, c) in call_ids.iter().enumerate() {
+                    if !c.is_empty() {
+                        call_pos.insert(c.as_str(), idx);
+                    }
                 }
-                _ => 0,
-            });
-            for (i, b) in at.into_iter().zip(results) {
-                m.blocks[i] = b;
+                let mut results: Vec<ContentBlock> = at.iter().map(|&i| m.blocks[i].clone()).collect();
+                results.sort_by_key(|b| match b {
+                    ContentBlock::ToolResult { id, .. } if !id.is_empty() => {
+                        call_pos.get(id.as_str()).copied().unwrap_or(0)
+                    }
+                    _ => 0,
+                });
+                for (i, b) in at.into_iter().zip(results) {
+                    m.blocks[i] = b;
+                }
             }
         }
     }
@@ -609,5 +617,112 @@ mod tests {
             user_msg(Vec::new()),
         ];
         assert_eq!(last_user_index(&empty_user), Some(2));
+    }
+
+    #[test]
+    fn push_assistant_content_single_pass_matches_reference_and_scales_linearly() {
+        fn ref_spans(base: usize, s: &str) -> Vec<(usize, usize)> {
+            let mut spans = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < s.len() {
+                let mut best: Option<(usize, usize)> = None;
+                for &gtok in &GROUNDING_TOKENS {
+                    if let Some(pos) = s[cursor..].find(gtok) {
+                        let abs = cursor + pos;
+                        if best.map_or(true, |(b_pos, _)| abs < b_pos) {
+                            best = Some((abs, abs + gtok.len()));
+                        }
+                    }
+                }
+                match best {
+                    Some((st, en)) => {
+                        spans.push((base + st, base + en));
+                        cursor = en;
+                    }
+                    None => break,
+                }
+            }
+            spans
+        }
+
+        let cases = [
+            "",
+            "plain text with <tags> and <｜fake｜> and trailing <",
+            "<｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜><｜point｜>[1,2]<｜/point｜><｜polygon｜>[[1,2]]<｜/polygon｜>",
+            "prefix <<｜ref｜>nested <｜not_a_token｜> <<｜/ref｜> utf8 Łódź 天気 <｜box｜>",
+            "<｜box｜><｜box｜><｜/box｜><｜",
+        ];
+        for c in cases {
+            let mut p = EncodedPrompt::new();
+            p.push_literal("hdr:");
+            let base = p.text.len();
+            p.push_assistant_content(c);
+            assert_eq!(p.special_spans, ref_spans(base, c), "mismatch on case: {c}");
+        }
+
+        // Large-input regression: 2,000 grounding hits + 256 KB tail with zero other tokens.
+        let mut big = "<｜box｜>x".repeat(2000);
+        big.push_str(&"a".repeat(256 * 1024));
+        let mut p = EncodedPrompt::new();
+        p.push_assistant_content(&big);
+        assert_eq!(p.special_spans.len(), 2000);
+        assert_eq!(p.special_spans[0], (0, "<｜box｜>".len()));
+    }
+
+    #[test]
+    fn normalize_messages_tool_result_hashmap_preserves_rposition_order() {
+        let msgs = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                tool_calls: vec![
+                    ToolCall { name: "t0".to_string(), params: Vec::new() },
+                    ToolCall { name: "t1".to_string(), params: Vec::new() },
+                    ToolCall { name: "t2".to_string(), params: Vec::new() },
+                    ToolCall { name: "t3".to_string(), params: Vec::new() },
+                ],
+                tool_call_ids: vec![
+                    "dup".to_string(),
+                    "mid".to_string(),
+                    "dup".to_string(), // rposition("dup") == 2, after "mid" (1)
+                    "last".to_string(),
+                ],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "last".to_string(),
+                blocks: vec![ContentBlock::Text("r_last".to_string())],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "unknown".to_string(), // sorts as 0
+                blocks: vec![ContentBlock::Text("r_unk".to_string())],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "dup".to_string(), // sorts as 2
+                blocks: vec![ContentBlock::Text("r_dup".to_string())],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "mid".to_string(), // sorts as 1
+                blocks: vec![ContentBlock::Text("r_mid".to_string())],
+                ..Default::default()
+            },
+        ];
+        let norm = normalize_messages(msgs);
+        assert_eq!(norm.len(), 2);
+        let ids: Vec<&str> = norm[1]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["unknown", "mid", "dup", "last"]);
     }
 }

@@ -25,11 +25,11 @@ static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1000);
 static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAX_TOKENS: i32 = 8192;
-const MAX_TOKENS_CAP: i32 = 131_072;
+const MAX_TOKENS_CAP: i32 = 262_144;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQ_BYTES: usize = 128 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
 const VOCAB_SIZE: i32 = 129_280;
 const MAX_CACHE_SALT_BYTES: usize = 4096;
@@ -62,6 +62,25 @@ mod posix_shutdown {
     extern "C" {
         fn signal(sig: i32, handler: usize) -> usize;
         fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+    }
+
+    /// Pin non-RT frontend HTTP/SSE threads onto GB10 A725 cores {0..4, 10..14} so they
+    /// never preempt X925 engine/RoCE/Engram cores {5..9, 15..19}. No-op on <20-core hosts.
+    pub fn pin_current_thread_a725() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let ncpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0);
+            if ncpus >= 20 {
+                let mut mask = [0u64; 16]; // 1024-bit cpu_set_t
+                // Bits 0..=4 and 10..=14 (GB10 A725 efficiency cluster)
+                mask[0] = (0x1Fu64) | (0x1Fu64 << 10);
+                unsafe { let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()); }
+            }
+        }
     }
 
     const SIG_DFL: usize = 0;
@@ -84,6 +103,19 @@ mod posix_shutdown {
 
     /// Wait up to `timeout_ms` for `fd` to become readable. Returns true if readable or errored
     /// (caller should call `accept`), false on timeout or EINTR.
+    #[cfg(target_os = "linux")]
+    pub fn set_tcp_quickack(fd: RawFd) {
+        unsafe extern "C" {
+            fn setsockopt(sockfd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
+        }
+        const IPPROTO_TCP: i32 = 6;
+        const TCP_QUICKACK: i32 = 12;
+        let one: i32 = 1;
+        unsafe {
+            let _ = setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, (&one as *const i32).cast(), 4);
+        }
+    }
+
     pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> bool {
         let mut pfd = PollFd {
             fd,
@@ -252,6 +284,12 @@ struct CliConfig {
 impl CliConfig {
     fn is_worker_mode(&self) -> bool {
         self.worker || self.rank != 0
+    }
+
+    /// The model reads token IDs of its own tokenizer.json; the built-in vocabulary is for tests. `scaffold` says
+    /// whether the engine is a test engine, once it is loaded.
+    fn has_vocabulary(&self, scaffold: Option<bool>) -> bool {
+        self.tokenizer.is_some() || (self.allow_scaffold && scaffold != Some(false))
     }
 }
 
@@ -654,15 +692,25 @@ fn python_number(raw: &str) -> String {
     if v.is_infinite() {
         return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    // Shortest round-trip digits as d.ddde<exp>; Python goes exponential outside [1e-4, 1e16).
-    let sci = format!("{v:e}");
+    // Shortest round-trip digits as d.ddde<exp>. If two are equally near, Rust takes the upper one, but
+    // Python the one with an even last digit, as rounding to that many digits does.
+    let mut sci = format!("{v:e}");
+    let decimals = sci.split_once('e').unwrap().0.split_once('.').map_or(0, |(_, d)| d.len());
+    let even = format!("{v:.decimals$e}");
+    if even.parse() == Ok(v) {
+        sci = even;
+    }
     let (mantissa, exp) = sci.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
-    if v == 0.0 || (-4..16).contains(&exp) {
-        let plain = format!("{v}");
-        return if plain.contains('.') { plain } else { format!("{plain}.0") };
+    // Python goes exponential outside [1e-4, 1e16).
+    if !(-4..16).contains(&exp) {
+        return format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     }
-    format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = format!("{}{digits:0<1$}", "0".repeat((-exp).max(0) as usize), exp.max(0) as usize + 1);
+    let (int, frac) = digits.split_at(exp.max(0) as usize + 1);
+    format!("{sign}{int}.{}", if frac.is_empty() { "0" } else { frac })
 }
 
 struct JsonParser<'a> {
@@ -1011,8 +1059,37 @@ fn parse_content_blocks_with_images(
                         blocks.push(encoding1214::ContentBlock::Image(images.len()));
                         images.push(prepared);
                     }
+                    "document" => {
+                        if let Some(title) = item.get("title").and_then(JsonVal::as_str) {
+                            if !title.is_empty() {
+                                push_text(&mut blocks, &format!("[Document: {title}]\n"));
+                            }
+                        }
+                        if let Some(src) = item.get("source") {
+                            let stype = src.get("type").and_then(JsonVal::as_str).unwrap_or("");
+                            if stype == "text" {
+                                if let Some(data) = src.get("data").and_then(JsonVal::as_str) {
+                                    push_text(&mut blocks, data);
+                                }
+                            } else if let Some(content) = src.get("content") {
+                                let sub = parse_content_blocks_with_images(
+                                    content, false, mark_unsupported, vision_enabled, images, total_vis_tokens,
+                                )?;
+                                blocks.extend(sub);
+                            } else if mark_unsupported {
+                                blocks.push(encoding1214::ContentBlock::Unsupported("document".to_string()));
+                            }
+                        } else if let Some(content) = item.get("content") {
+                            let sub = parse_content_blocks_with_images(
+                                content, false, mark_unsupported, vision_enabled, images, total_vis_tokens,
+                            )?;
+                            blocks.extend(sub);
+                        } else if mark_unsupported {
+                            blocks.push(encoding1214::ContentBlock::Unsupported("document".to_string()));
+                        }
+                    }
                     "tool_result" => {
-                        let sub = match item.get("content") {
+                        let mut sub = match item.get("content") {
                             Some(c) => parse_content_blocks_with_images(
                                 c,
                                 false,
@@ -1023,6 +1100,9 @@ fn parse_content_blocks_with_images(
                             )?,
                             None => Vec::new(),
                         };
+                        if item.get("is_error").and_then(JsonVal::as_bool) == Some(true) {
+                            sub.insert(0, encoding1214::ContentBlock::Text("Error: ".to_string()));
+                        }
                         let id = item.get("tool_use_id").and_then(JsonVal::as_str).unwrap_or("").to_string();
                         blocks.push(encoding1214::ContentBlock::ToolResult { id, blocks: sub });
                     }
@@ -1058,10 +1138,16 @@ fn parse_assistant_thinking_blocks(msg_obj: &JsonVal) -> Option<String> {
     }
 }
 
-fn request_has_tools_enabled(root: &JsonVal) -> bool {
+/// `tool_choice` and its kind: the string itself, or the `type` of an object. An object without a type
+/// that names a tool asks for that tool.
+fn tool_choice(root: &JsonVal) -> (&JsonVal, Option<&str>) {
     let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
-    if kind == Some("none") {
+    let names = || choice.get("function").or_else(|| choice.get("name")).map(|_| "function");
+    (choice, choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str)).or_else(names))
+}
+
+fn request_has_tools_enabled(root: &JsonVal) -> bool {
+    if tool_choice(root).1 == Some("none") {
         return false;
     }
     let declares = |v: &JsonVal| v.get("tools").and_then(JsonVal::as_arr).is_some_and(|tools| !tools.is_empty());
@@ -1175,49 +1261,83 @@ fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
 /// Returns true if `tool_choice` forces a tool invocation (required, any, or a specific named tool).
 /// Shared between request validation (constrained `response_format` conflict check) and `parse_tools`.
 fn is_mandatory_tool_choice(root: &JsonVal) -> bool {
-    let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
-    matches!(kind, Some("required" | "any" | "function" | "tool"))
-        || (matches!(choice, JsonVal::Obj(_)) && !matches!(kind, Some("none" | "auto")))
+    matches!(tool_choice(root).1, Some("required" | "any" | "function" | "tool"))
+}
+
+/// What `tool_choice` leaves of the declared tools, wherever they are declared.
+struct ToolRules {
+    none: bool,
+    only: Option<String>,
+    /// The reference template has no tool_choice field. The visible schemas are constrained, and this
+    /// literal line follows them if the caller requires a tool.
+    instruction: String,
+}
+
+impl ToolRules {
+    fn of(root: &JsonVal) -> Result<Self, String> {
+        let (choice, kind) = tool_choice(root);
+        let mut rules = ToolRules { none: false, only: None, instruction: String::new() };
+        let keep_none_prefix = kind == Some("none")
+            && std::env::var("DS41_TOOL_CHOICE_NONE_KEEP_PREFIX").is_ok_and(|v| v == "1")
+            && root.get("messages").and_then(JsonVal::as_arr).is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m.get("role").and_then(JsonVal::as_str) == Some("tool")
+                        || m.get("tool_calls").and_then(JsonVal::as_arr).is_some_and(|a| !a.is_empty())
+                        || m.get("content").and_then(JsonVal::as_arr).is_some_and(|arr| {
+                            arr.iter().any(|b| matches!(
+                                b.get("type").and_then(JsonVal::as_str),
+                                Some("tool_use" | "tool_result")
+                            ))
+                        })
+                })
+            });
+        match kind {
+            Some("none") if !keep_none_prefix => rules.none = true,
+            Some("none") => {}
+            Some("function" | "tool") => {
+                let name = choice.get("function").unwrap_or(choice).get("name").and_then(JsonVal::as_str);
+                let name = qualified_tool_name(name.ok_or("tool_choice requires a name")?, None)?;
+                rules.instruction = format!("You MUST call the tool \"{}\" in your next response.\n", json_escape(&name));
+                rules.only = Some(name);
+            }
+            Some("required" | "any") => {
+                rules.instruction = "You MUST call at least one tool in your next response.\n".to_string();
+            }
+            Some("auto") | None => {}
+            _ => return Err("unsupported tool_choice".to_string()),
+        }
+        Ok(rules)
+    }
+
+    fn schemas(&self, tools: &[JsonVal]) -> Result<Vec<String>, String> {
+        let mut schemas = Vec::new();
+        for tool in if self.none { &[][..] } else { tools } {
+            let (schema, name) = tool_schema(tool)?;
+            if self.only.as_ref().is_none_or(|only| *only == name) {
+                schemas.push(schema);
+            }
+        }
+        Ok(schemas)
+    }
+
+    /// The tools of the request itself.
+    fn request_schemas(&self, root: &JsonVal) -> Result<Vec<String>, String> {
+        match root.get("tools") {
+            None | Some(JsonVal::Null) => Ok(Vec::new()),
+            _ if self.none => Ok(Vec::new()),
+            Some(v) => self.schemas(v.as_arr().ok_or("tools must be an array")?),
+        }
+    }
 }
 
 fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, String> {
-    let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
-    let forced = match kind {
-        Some("none") => return Ok(None),
-        Some("function" | "tool") => Some(choice.get("function").unwrap_or(choice)
-            .get("name").and_then(JsonVal::as_str).ok_or("tool_choice requires a name")?),
-        Some("auto" | "required" | "any") | None => None,
-        _ => return Err("unsupported tool_choice".to_string()),
-    };
-    let tools = match root.get("tools") {
-        None | Some(JsonVal::Null) => &[][..],
-        Some(v) => v.as_arr().ok_or("tools must be an array")?,
-    };
-    let forced = forced.map(|name| qualified_tool_name(name, None)).transpose()?;
-    let mut schemas = Vec::new();
-    for tool in tools {
-        let (schema, name) = tool_schema(tool)?;
-        if forced.as_ref().is_none_or(|selected| *selected == name) {
-            schemas.push(schema);
-        }
+    let rules = ToolRules::of(root)?;
+    let schemas = rules.request_schemas(root)?;
+    match (schemas.is_empty(), rules.instruction.is_empty()) {
+        (true, true) => Ok(None),
+        (true, false) => Err("tool_choice requires a matching tool".to_string()),
+        _ => Ok(Some(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction: rules.instruction })),
     }
-    // The reference template has no tool_choice field. Constrain the visible schemas
-    // and append a literal instruction only when the caller requires a tool.
-    let instruction = if let Some(name) = &forced {
-        format!("You MUST call the tool \"{}\" in your next response.\n", json_escape(name))
-    } else if matches!(kind, Some("required" | "any")) {
-        "You MUST call at least one tool in your next response.\n".to_string()
-    } else if schemas.is_empty() {
-        return Ok(None);
-    } else {
-        String::new()
-    };
-    if schemas.is_empty() {
-        return Err("tool_choice requires a matching tool".to_string());
-    }
-    Ok(Some(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction }))
 }
 
 /// Parse full multi-message conversation preserving `"system"`, `"user"`, `"assistant"`, `"tool"`
@@ -1227,6 +1347,7 @@ fn parse_chat_messages_with_images(
     root: &JsonVal,
     vision_enabled: bool,
 ) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    let rules = ToolRules::of(root)?;
     let mut msgs = Vec::new();
     let mut images = Vec::new();
     let mut total_vis_tokens = 0u32;
@@ -1299,9 +1420,11 @@ fn parse_chat_messages_with_images(
         };
         // Message-level fields of the official format.
         let own_tools = item.get("tools").and_then(JsonVal::as_arr).unwrap_or_default();
-        if role == "system" {
-            if !own_tools.is_empty() {
-                let schemas = own_tools.iter().map(|t| tool_schema(t).map(|s| s.0)).collect::<Result<Vec<_>, _>>()?;
+        let mut has_tools = !rules.none && !own_tools.is_empty();
+        if matches!(role.as_str(), "system" | "developer") {
+            let schemas = rules.schemas(own_tools)?;
+            has_tools = !schemas.is_empty();
+            if has_tools {
                 blocks.push(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction: String::new() });
             }
             if let Some(format) = item.get("response_format").filter(|f| !matches!(f, JsonVal::Null)) {
@@ -1315,7 +1438,7 @@ fn parse_chat_messages_with_images(
             tool_calls,
             tool_call_ids,
             tool_call_id: item.get("tool_call_id").and_then(JsonVal::as_str).unwrap_or("").to_string(),
-            has_tools: !own_tools.is_empty(),
+            has_tools,
             task: item.get("task").and_then(JsonVal::as_str).map(str::to_string),
             wo_eos: json_bool_or(item, "wo_eos", false),
         });
@@ -1325,17 +1448,24 @@ fn parse_chat_messages_with_images(
     }
     // Merge first: the images must follow the prompt order of the sorted tool results.
     let mut msgs = encoding1214::normalize_messages(msgs);
-    if let Some(tools) = parse_tools(root)? {
+    let schemas = rules.request_schemas(root)?;
+    let mut rule = Some(rules.instruction).filter(|line| !line.is_empty());
+    // A leading system message with tools of its own takes the place of the request's.
+    if !schemas.is_empty() && !(msgs[0].role == "system" && msgs[0].has_tools) {
         if msgs[0].role != "system" {
             msgs.insert(0, encoding1214::ChatMessage { role: "system".to_string(), ..Default::default() });
         }
-        if !msgs[0].has_tools {
-            // Before a response format, which the official encoder renders last.
-            let at = msgs[0].blocks.iter().position(|b| matches!(b, encoding1214::ContentBlock::ResponseFormat(_)));
-            let at = at.unwrap_or(msgs[0].blocks.len());
-            msgs[0].blocks.insert(at, tools);
-            msgs[0].has_tools = true;
-        }
+        // Before a response format, which the official encoder renders last.
+        let at = msgs[0].blocks.iter().position(|b| matches!(b, encoding1214::ContentBlock::ResponseFormat(_)));
+        let at = at.unwrap_or(msgs[0].blocks.len());
+        let instruction = rule.take().unwrap_or_default();
+        msgs[0].blocks.insert(at, encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction });
+        msgs[0].has_tools = true;
+    }
+    if let Some(line) = rule {
+        let last = msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()).rev()
+            .find_map(|b| if let encoding1214::ContentBlock::Tools { instruction, .. } = b { Some(instruction) } else { None });
+        *last.ok_or("tool_choice requires a matching tool")? = line;
     }
     let mut unordered: Vec<Option<vision::PreparedImage>> = images.into_iter().map(Some).collect();
     let images = encoding1214::image_order(&msgs).into_iter().map(|i| unordered[i].take().unwrap()).collect();
@@ -1392,13 +1522,50 @@ fn json_bool_or(root: &JsonVal, key: &str, default: bool) -> bool {
     root.get(key).and_then(JsonVal::as_bool).unwrap_or(default)
 }
 
+fn thinking_obj_enabled(root: &JsonVal, key: &str) -> bool {
+    match root.get(key) {
+        Some(JsonVal::Bool(b)) => *b,
+        Some(JsonVal::Obj(_)) => root.get(key).and_then(|v| v.get("type")).and_then(JsonVal::as_str) != Some("disabled"),
+        _ => true,
+    }
+}
+
+fn parse_thinking_mode_opt(obj: &JsonVal, param: &str) -> Result<Option<bool>, String> {
+    match obj.get("thinking_mode") {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Str(s)) => match s.as_str() {
+            "thinking" => Ok(Some(true)),
+            "chat" => Ok(Some(false)),
+            _ => Err(sampling_error(
+                param,
+                "Expected \"thinking\" or \"chat\"",
+                "invalid_parameter",
+            )),
+        },
+        _ => Err(sampling_error(
+            param,
+            "Expected \"thinking\" or \"chat\"",
+            "invalid_parameter",
+        )),
+    }
+}
+
 fn thinking_allowed(root: &JsonVal) -> bool {
     json_bool_or(root, "enable_thinking", true)
-        && json_bool_or(root, "thinking", true)
+        && thinking_obj_enabled(root, "thinking")
         && root.get("chat_template_kwargs").is_none_or(|kwargs| {
             json_bool_or(kwargs, "enable_thinking", true)
-                && json_bool_or(kwargs, "thinking", true)
+                && thinking_obj_enabled(kwargs, "thinking")
         })
+}
+
+fn thinking_allowed_checked(root: &JsonVal) -> Result<bool, String> {
+    let top_mode = parse_thinking_mode_opt(root, "thinking_mode")?;
+    let kw_mode = match root.get("chat_template_kwargs") {
+        Some(kwargs) => parse_thinking_mode_opt(kwargs, "chat_template_kwargs.thinking_mode")?,
+        None => None,
+    };
+    Ok(thinking_allowed(root) && top_mode.unwrap_or(true) && kw_mode.unwrap_or(true))
 }
 
 fn parse_seed(value: &str) -> Option<u64> {
@@ -1502,14 +1669,31 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     };
     let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
-    let reasoning_effort = match root.get("reasoning_effort").and_then(JsonVal::as_str) {
-        Some("none") => 0,
-        Some("minimal" | "low") => 50,
-        Some("medium" | "high" | "xhigh") => 75,
-        Some("max") => 100,
-        _ => integer("reasoning_effort", 75, 0, 100)?,
+    let eff_val = root
+        .get("reasoning_effort")
+        .filter(|v| !matches!(v, JsonVal::Null))
+        .or_else(|| {
+            root.get("chat_template_kwargs")
+                .and_then(|kw| kw.get("reasoning_effort"))
+                .filter(|v| !matches!(v, JsonVal::Null))
+        });
+    let reasoning_effort = match eff_val {
+        None => 75,
+        Some(JsonVal::Str(s)) => match s.as_str() {
+            "none" => 0,
+            "minimal" | "low" => 50,
+            "medium" | "high" | "xhigh" => 75,
+            "max" => 100,
+            _ => return Err(invalid("reasoning_effort", "Expected none, minimal, low, medium, high, xhigh, max, or integer in [0, 100]")),
+        },
+        Some(JsonVal::Num(n)) => n
+            .parse::<i32>()
+            .ok()
+            .filter(|v| (0..=100).contains(v))
+            .ok_or_else(|| invalid("reasoning_effort", "Expected an integer in [0, 100]"))?,
+        _ => return Err(invalid("reasoning_effort", "Expected a string preset or integer in [0, 100]")),
     };
-    let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
+    let reasoning_effort = if thinking_allowed_checked(root)? { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
@@ -1779,13 +1963,32 @@ impl std::ops::Deref for StepBatch {
 
 type StepResult = Result<StepBatch, i32>;
 
+/// Shared prefix-cache outcome updated by the driver thread when a request leaves
+/// `DS41_PREFIX_INFLIGHT_SHARE` hold and learns its final reused prefix length.
+#[derive(Default)]
+pub(crate) struct LivePrefix(Mutex<Option<ffi::Ds41PrefixInfo>>);
+
+impl LivePrefix {
+    pub(crate) fn new(info: Option<ffi::Ds41PrefixInfo>) -> Self {
+        Self(Mutex::new(info))
+    }
+
+    pub(crate) fn get(&self) -> Option<ffi::Ds41PrefixInfo> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set(&self, info: ffi::Ds41PrefixInfo) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+}
+
 /// Admission result sent back by the driver thread: the engine status plus, on success, the
-/// prefix-cache outcome read right after submit (before any step can finish the request).
+/// live prefix-cache outcome handle (populated at submit and refreshed on hold release).
 /// The prompt and images come back too: for a retry with the pixels the engine asked for, and so
 /// that the HTTP thread, not the driver, stores features and frees the buffers.
 struct SubmitReply {
     rc: i32,
-    prefix: Option<ffi::Ds41PrefixInfo>,
+    prefix: Option<Arc<LivePrefix>>,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
 }
@@ -1817,7 +2020,7 @@ fn engine_submit(
     if engine.supports_image_refs() {
         let verify = vision_cache::global().verify();
         let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.ffi_ref(verify)).collect();
-        if !opts.is_default() {
+        if engine.supports_image_refs_ex() || !opts.is_default() {
             return match engine.submit_images_ex(params, prompt_ids, &mut refs, opts) {
                 Ok(cached) => {
                     for (img, r) in images.iter_mut().zip(&refs) {
@@ -1922,6 +2125,7 @@ struct PromptLogprobsJob {
     prompt_ids: Vec<i32>,
     opts: ffi::Ds41SubmitOpts,
     want_next: bool,
+    top_k: i32,
     cancelled: Arc<AtomicBool>,
     reply: SyncSender<Result<ffi::PromptLogprobsOutput, i32>>,
 }
@@ -2425,7 +2629,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         grammar: Option<Arc<json_schema::SchemaMask>>,
-    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
+    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), i32> {
         self.submit_vl_with_prefix_opts(params, prompt_ids, images, ffi::Ds41SubmitOpts::default(), grammar)
     }
 
@@ -2436,7 +2640,7 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
-    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
+    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), i32> {
         let mut encode = |input| self.encode_image(input, None);
         let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
         let cache = vision_cache::global();
@@ -2507,7 +2711,7 @@ impl EngineDriver {
         grammar: Option<Arc<json_schema::SchemaMask>>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
-    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), GenerationError> {
+    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), GenerationError> {
         let deadline = Instant::now() + timeout;
         let mut attempt = 0usize;
         let mut wait_err: Option<GenerationError> = None;
@@ -2662,6 +2866,18 @@ impl EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> PromptLogprobsResult {
+        self.eval_prompt_logprobs_topk_ex(prompt_ids, opts, want_next, 0, timeout, disconnected)
+    }
+
+    fn eval_prompt_logprobs_topk_ex(
+        &self,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        want_next: bool,
+        top_k: i32,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
         let submitted_at = Instant::now();
         let prompt_len = prompt_ids.len() as u64;
         let record_err = |err: GenerationError| -> PromptLogprobsResult {
@@ -2693,6 +2909,7 @@ impl EngineDriver {
                 prompt_ids,
                 opts,
                 want_next,
+                top_k,
                 cancelled: Arc::clone(&cancelled),
                 reply: reply_tx,
             });
@@ -2869,6 +3086,9 @@ fn driver_loop(
     mut ledger: pace::Ledger,
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
+    // Tracks only requests admitted with 0 reused tokens (e.g., DS41_PREFIX_INFLIGHT_SHARE held
+    // followers) so we refresh their LivePrefix once when they emit their first token.
+    let mut pending_prefix_refresh: HashMap<u64, Arc<LivePrefix>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
@@ -3046,6 +3266,7 @@ fn driver_loop(
             for lp_job in pending.prompt_logprobs {
                 let _ = lp_job.reply.send(Err(-6));
             }
+            pending_prefix_refresh.clear();
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);
                 let _ = tx.try_send(Err(-6));
@@ -3137,10 +3358,11 @@ fn driver_loop(
                 pending_prompt_logprobs.push_front(lp_job);
                 break;
             }
-            let res = engine.prompt_logprobs_ex_cancellable(
+            let res = engine.prompt_logprobs_topk_ex_cancellable(
                 &lp_job.prompt_ids,
                 &lp_job.opts,
                 lp_job.want_next,
+                lp_job.top_k,
                 &lp_job.cancelled,
             );
             let fatal_rc = matches!(res, Err(ffi::DS41_ERR_INTERNAL)).then_some(ffi::DS41_ERR_INTERNAL);
@@ -3258,10 +3480,15 @@ fn driver_loop(
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
-                prefix = engine
+                let prefix_opt = engine
                     .prefix_info(req_id)
                     .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
-                let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
+                let reused = prefix_opt.map_or(0, |p| p.reused_tokens as usize);
+                let live_prefix = Arc::new(LivePrefix::new(prefix_opt));
+                if prefix_opt.map_or(true, |p| p.reused_tokens == 0) {
+                    pending_prefix_refresh.insert(req_id, Arc::clone(&live_prefix));
+                }
+                prefix = Some(live_prefix);
                 ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
             } else if let Some(crc) = cancel_after_admit_rc {
                 if crc == ffi::DS41_OK {
@@ -3317,16 +3544,44 @@ fn driver_loop(
             engine.set_stream_slack(slack);
         }
         let step_start = trace.as_ref().map(|_| Instant::now());
+        if !pending_prefix_refresh.is_empty() {
+            pending_prefix_refresh.retain(|id, _| active_senders.contains_key(id));
+        }
         let mut early_failed: Vec<u64> = Vec::new();
+        let mut early_seen: Vec<u64> = Vec::new();
         let mut first_early: Option<Instant> = None;
+        let check_early_prefix = !pending_prefix_refresh.is_empty();
         let stepped = engine.step_early(&mut out_buf, &mut |tokens: &[ffi::Ds41StepToken]| {
             if step_start.is_some() {
                 first_early.get_or_insert_with(Instant::now);
+            }
+            if check_early_prefix {
+                for t in tokens {
+                    if !early_seen.contains(&t.request_id) {
+                        early_seen.push(t.request_id);
+                    }
+                }
             }
             send_early(&active_senders, &mut ledger, tokens, &mut early_failed)
         });
         match stepped {
             Ok(n) => {
+                if !pending_prefix_refresh.is_empty() {
+                    for req_id in early_seen {
+                        if let Some(lp) = pending_prefix_refresh.remove(&req_id) {
+                            if let Some(info) = engine.prefix_info(req_id) {
+                                lp.set(info);
+                            }
+                        }
+                    }
+                    for tok in &out_buf[..n] {
+                        if let Some(lp) = pending_prefix_refresh.remove(&tok.request_id) {
+                            if let Some(info) = engine.prefix_info(tok.request_id) {
+                                lp.set(info);
+                            }
+                        }
+                    }
+                }
                 let mut auto_cancel_fault: Option<i32> = None;
                 for req_id in early_failed {
                     if let Some(frc) = reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id) {
@@ -3445,7 +3700,7 @@ enum StepRecv<'a> {
         req_id: u64,
         rx: Receiver<StepResult>,
         finished: bool,
-        prefix: Option<ffi::Ds41PrefixInfo>,
+        prefix: Option<Arc<LivePrefix>>,
         pacer: pace::Pacer,
         submitted_at: Instant,
         ttft_recorded: bool,
@@ -3464,6 +3719,12 @@ enum StepRecv<'a> {
         finished: bool,
         prefix: Option<ffi::Ds41PrefixInfo>,
     },
+    #[cfg(test)]
+    ScriptedLive {
+        rx: Receiver<StepResult>,
+        finished: bool,
+        prefix: Arc<LivePrefix>,
+    },
 }
 
 impl StepRecv<'_> {
@@ -3473,7 +3734,7 @@ impl StepRecv<'_> {
             #[cfg(test)]
             StepRecv::Direct { finished, .. } => *finished,
             #[cfg(test)]
-            StepRecv::Scripted { finished, .. } => *finished,
+            StepRecv::Scripted { finished, .. } | StepRecv::ScriptedLive { finished, .. } => *finished,
         }
     }
 
@@ -3517,7 +3778,7 @@ impl StepRecv<'_> {
                 cancel_and_drain_req(engine, *req_id);
             }
             #[cfg(test)]
-            StepRecv::Scripted { finished, .. } => {
+            StepRecv::Scripted { finished, .. } | StepRecv::ScriptedLive { finished, .. } => {
                 *finished = true;
             }
         }
@@ -3531,14 +3792,22 @@ impl StepRecv<'_> {
         }
     }
 
-    /// Prefix-cache outcome reported at admission (None: library without the symbol).
+    /// Latest prefix-cache outcome (admission or post-hold resolution; None if library lacks symbol).
     fn prefix(&self) -> Option<ffi::Ds41PrefixInfo> {
         match self {
-            StepRecv::Driver { prefix, .. } => *prefix,
+            StepRecv::Driver { prefix, .. } => prefix.as_ref().and_then(|p| p.get()),
             #[cfg(test)]
-            StepRecv::Direct { prefix, .. } => *prefix,
+            StepRecv::Direct { engine, req_id, prefix, .. } => {
+                if prefix.map_or(true, |p| p.reused_tokens == 0) {
+                    engine.prefix_info(*req_id).or(*prefix)
+                } else {
+                    *prefix
+                }
+            }
             #[cfg(test)]
             StepRecv::Scripted { prefix, .. } => *prefix,
+            #[cfg(test)]
+            StepRecv::ScriptedLive { prefix, .. } => prefix.get(),
         }
     }
 
@@ -3604,7 +3873,7 @@ impl StepRecv<'_> {
                     step_and_drain_for_req(engine, *req_id).map(StepBatch::Wide)
                 }
                 #[cfg(test)]
-                StepRecv::Scripted { rx, finished, .. } => {
+                StepRecv::Scripted { rx, finished, .. } | StepRecv::ScriptedLive { rx, finished, .. } => {
                     let result = match rx.recv_timeout(slice) {
                         Ok(result) => result,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -3635,7 +3904,9 @@ impl StepRecv<'_> {
                         }
                     }
                     #[cfg(test)]
-                    StepRecv::Direct { .. } | StepRecv::Scripted { .. } => {}
+                    StepRecv::Direct { .. }
+                    | StepRecv::Scripted { .. }
+                    | StepRecv::ScriptedLive { .. } => {}
                 }
             }
             if let Some(last) = toks.iter().find(|t| t.is_finished != 0) {
@@ -3663,7 +3934,8 @@ impl StepRecv<'_> {
                     #[cfg(test)]
                     StepRecv::Direct { finished, .. } => *finished = true,
                     #[cfg(test)]
-                    StepRecv::Scripted { finished, .. } => *finished = true,
+                    StepRecv::Scripted { finished, .. }
+                    | StepRecv::ScriptedLive { finished, .. } => *finished = true,
                 }
                 if last.finish_reason == 3 {
                     return Err(GenerationError::Cancelled);
@@ -3748,6 +4020,21 @@ trait EngineBackend {
     ) -> PromptLogprobsResult {
         if opts.is_default() {
             self.eval_prompt_logprobs(prompt_ids, want_next, timeout, disconnected)
+        } else {
+            Err(GenerationError::EngineError(ffi::DS41_ERR_NOT_FOUND))
+        }
+    }
+    fn eval_prompt_logprobs_topk_ex(
+        &self,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        want_next: bool,
+        top_k: i32,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        if top_k == 0 {
+            self.eval_prompt_logprobs_ex(prompt_ids, opts, want_next, timeout, disconnected)
         } else {
             Err(GenerationError::EngineError(ffi::DS41_ERR_NOT_FOUND))
         }
@@ -3961,6 +4248,18 @@ impl EngineBackend for EngineDriver {
         EngineDriver::eval_prompt_logprobs_ex(self, prompt_ids, opts, want_next, timeout, disconnected)
     }
 
+    fn eval_prompt_logprobs_topk_ex(
+        &self,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        want_next: bool,
+        top_k: i32,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        EngineDriver::eval_prompt_logprobs_topk_ex(self, prompt_ids, opts, want_next, top_k, timeout, disconnected)
+    }
+
     fn submit_request_vl<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
@@ -4149,6 +4448,23 @@ impl EngineBackend for ffi::LoadedEngine {
         }
         let never = AtomicBool::new(false);
         self.prompt_logprobs_ex_cancellable(&prompt_ids, &opts, want_next, &never)
+            .map_err(GenerationError::EngineError)
+    }
+
+    fn eval_prompt_logprobs_topk_ex(
+        &self,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        want_next: bool,
+        top_k: i32,
+        _timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        if disconnected() {
+            return Err(GenerationError::Disconnected);
+        }
+        let never = AtomicBool::new(false);
+        self.prompt_logprobs_topk_ex_cancellable(&prompt_ids, &opts, want_next, top_k, &never)
             .map_err(GenerationError::EngineError)
     }
 
@@ -4568,7 +4884,6 @@ fn run_stream_to_completion_with_stops_and_pending(
     initial_pending_bytes: &[u8],
 ) -> Result<(GenerationResult, Option<String>), GenerationError> {
     let mut wait = GenerationWait::new(timeout, disconnected);
-    let prefix = stream.prefix();
     let mut rendered_tokens: Vec<i32> = Vec::new();
     let mut completion_tokens: usize = 0;
     let mut reasoning = ReasoningTokens::new(tokenizer, thinking_on);
@@ -4627,7 +4942,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                         completion_tokens,
                         reasoning_tokens: reasoning.count,
                         finish_reason_code: 1,
-                        prefix,
+                        prefix: stream.prefix(),
                     },
                     matched,
                 ));
@@ -4639,7 +4954,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                         completion_tokens,
                         reasoning_tokens: reasoning.count,
                         finish_reason_code,
-                        prefix,
+                        prefix: stream.prefix(),
                     },
                     None,
                 ));
@@ -4653,7 +4968,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                     completion_tokens,
                     reasoning_tokens: reasoning.count,
                     finish_reason_code,
-                    prefix,
+                    prefix: stream.prefix(),
                 },
                 None,
             ));
@@ -5156,7 +5471,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
     if rc == ffi::DS41_ERR_INVALID_ARG {
         return http_json_error(
             "400 Bad Request",
-            "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)\"}",
+            r#"{"error":{"type":"invalid_request_error","message":"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)"}}"#,
         );
     }
     if rc == ffi::DS41_ERR_NOT_FOUND {
@@ -5166,12 +5481,13 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
         );
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
-        return http_json_error(
-            "503 Service Unavailable",
-            "{\"error\":\"engine busy or admission rejected\"}",
+        let msg = format!(
+            r#"{{"error":{{"type":"server_error","code":"server_busy","message":"{}"}}}}"#,
+            refused_text(rc, "engine busy or admission rejected")
         );
+        return http_json_error("503 Service Unavailable", &msg);
     }
-    let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
+    let msg = format!(r#"{{"error":{{"type":"server_error","message":"engine submit failed (rc={rc})"}}}}"#);
     http_json_error("500 Internal Server Error", &msg)
 }
 
@@ -5460,6 +5776,233 @@ fn handle_parsed_chat<B: EngineBackend>(
     drop(encoded);
     let prompt_len = prompt_ids.len();
 
+    // Exact OpenAI /v1/chat/completions logprobs + top_logprobs (1..20)
+    // via dense BF16 full-vocab evaluation (zero overhead on normal non-logprobs requests).
+    let want_logprobs = match root.get("logprobs") {
+        None | Some(JsonVal::Null) | Some(JsonVal::Bool(false)) => false,
+        Some(JsonVal::Bool(true)) => true,
+        _ => return sampling_error("logprobs", "Expected a boolean", "invalid_parameter"),
+    };
+    let req_top_logprobs: i32 = match root.get("top_logprobs") {
+        None | Some(JsonVal::Null) => if want_logprobs { 1 } else { 0 },
+        Some(JsonVal::Num(n)) => match n.parse::<i64>() {
+            Ok(v) if (0..=20).contains(&v) => v as i32,
+            _ => return sampling_error("top_logprobs", "Expected an integer in [0, 20]", "invalid_parameter"),
+        },
+        _ => return sampling_error("top_logprobs", "Expected an integer in [0, 20]", "invalid_parameter"),
+    };
+    if want_logprobs {
+        let include_usage = match parse_stream_include_usage(&root) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if !images.is_empty() {
+            return sampling_error("logprobs", "logprobs is not supported on multimodal requests", "invalid_parameter");
+        }
+        if params.temperature > 0.0 {
+            return sampling_error(
+                "temperature",
+                "logprobs on /v1/chat/completions currently supports only greedy decoding (temperature=0)",
+                "invalid_parameter",
+            );
+        }
+        if grammar.is_some() {
+            return sampling_error(
+                "response_format",
+                "logprobs is not supported with structured response_format grammar constraints",
+                "invalid_parameter",
+            );
+        }
+        if tools_enabled {
+            return sampling_error(
+                "tools",
+                "logprobs is not supported with tool calling",
+                "invalid_parameter",
+            );
+        }
+        if params.max_tokens > 64 {
+            return sampling_error(
+                "max_tokens",
+                "logprobs on /v1/chat/completions supports max_tokens in [1, 64]",
+                "invalid_parameter",
+            );
+        }
+        let remaining = backend.max_model_len().saturating_sub(prompt_len);
+        if remaining == 0 {
+            return sampling_error("messages", "No context left for completion", "context_length_exceeded");
+        }
+        let max_lp_tokens = (params.max_tokens as usize).min(remaining);
+        let top_k = req_top_logprobs.clamp(0, 20);
+        let eos_id = tokenizer.special_token_id(encoding1214::EOS_TOKEN).unwrap_or(1);
+        let thinking_on = params.thinking_mode != 0;
+        let mut cur_ids = prompt_ids;
+        let mut gen_ids: Vec<i32> = Vec::with_capacity(max_lp_tokens);
+        let mut lp_entries: Vec<(i32, f32, Vec<(i32, f32)>)> = Vec::with_capacity(max_lp_tokens);
+        let mut finish_reason = "length";
+        let timeout = generation_timeout(stream);
+        for _ in 0..max_lp_tokens {
+            let out = match backend.eval_prompt_logprobs_topk_ex(
+                cur_ids.clone(),
+                opts,
+                true,
+                top_k,
+                timeout,
+                disconnected,
+            ) {
+                Ok(o) => o,
+                Err(GenerationError::Disconnected) => return String::new(),
+                Err(GenerationError::EngineError(rc)) => {
+                    return submit_error_openai(rc, &params, prompt_len);
+                }
+                Err(other) => {
+                    let msg = format!(
+                        r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
+                        json_escape(&other.message()),
+                        other.code()
+                    );
+                    return http_json_error("504 Gateway Timeout", &msg);
+                }
+            };
+            let Some((next_tok, next_lp)) = out.next_token else {
+                finish_reason = "stop";
+                break;
+            };
+            if next_tok == eos_id && opts.ignore_eos == 0 {
+                finish_reason = "stop";
+                break;
+            }
+            cur_ids.push(next_tok);
+            gen_ids.push(next_tok);
+            let safe_lp = if next_lp.is_finite() { next_lp } else { -9999.0f32 };
+            lp_entries.push((next_tok, safe_lp, out.top_logprobs));
+            if !stop_sequences.is_empty() {
+                let mut check_marked = tokenizer.decode_marked(&gen_ids);
+                if dsml_parser::truncate_at_stop_sequence(&mut check_marked, thinking_on, &stop_sequences).is_some() {
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+        }
+        let mut completion = tokenizer.decode_marked(&gen_ids);
+        if dsml_parser::truncate_at_stop_sequence(&mut completion, thinking_on, &stop_sequences).is_some() {
+            finish_reason = "stop";
+            let kept_bytes = completion.as_str().len();
+            let mut pending = Vec::new();
+            let mut cur_marked = dsml_parser::MarkedText::default();
+            let mut kept_tokens = 0usize;
+            for (i, &tid) in gen_ids.iter().enumerate() {
+                if cur_marked.as_str().len() >= kept_bytes {
+                    break;
+                }
+                let is_last = i + 1 == gen_ids.len();
+                tokenizer.decode_marked_step(&[tid], &mut pending, is_last, &mut cur_marked);
+                kept_tokens = i + 1;
+            }
+            gen_ids.truncate(kept_tokens);
+            lp_entries.truncate(kept_tokens);
+        }
+        let parsed = dsml_parser::parse_completion(&completion, thinking_on, false);
+        let reasoning_tokens = if thinking_on {
+            match tokenizer
+                .special_token_id(encoding1214::THINK_END)
+                .and_then(|te| gen_ids.iter().position(|&id| id == te))
+            {
+                Some(pos) => pos + 1,
+                None => gen_ids.len(),
+            }
+        } else {
+            0
+        };
+        let format_token_bytes = |id: i32| -> (String, String) {
+            let raw = tokenizer.token_bytes(id);
+            let tok_str = String::from_utf8_lossy(&raw).into_owned();
+            let bytes_json = raw
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            (tok_str, bytes_json)
+        };
+        let mut content_lp = String::from("[");
+        for (idx, (tok_id, tok_lp, tops)) in lp_entries.iter().enumerate() {
+            if idx > 0 {
+                content_lp.push(',');
+            }
+            let (tok_str, bytes_json) = format_token_bytes(*tok_id);
+            content_lp.push_str(&format!(
+                "{{\"token\":\"{}\",\"logprob\":",
+                json_escape(&tok_str)
+            ));
+            push_json_f32_exact(&mut content_lp, *tok_lp);
+            content_lp.push_str(&format!(",\"bytes\":[{bytes_json}],\"top_logprobs\":["));
+            for (tidx, (tid, tlp)) in tops.iter().enumerate() {
+                if tidx > 0 {
+                    content_lp.push(',');
+                }
+                let (tstr, tbytes) = format_token_bytes(*tid);
+                let safe_tlp = if tlp.is_finite() { *tlp } else { -9999.0f32 };
+                content_lp.push_str(&format!("{{\"token\":\"{}\",\"logprob\":", json_escape(&tstr)));
+                push_json_f32_exact(&mut content_lp, safe_tlp);
+                content_lp.push_str(&format!(",\"bytes\":[{tbytes}]}}"));
+            }
+            content_lp.push_str("]}");
+        }
+        content_lp.push(']');
+
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cid = format!("chatcmpl-ds41-{}", params.request_id);
+        let model_esc = json_escape(&resolved_model.model_id);
+        let usage_json = openai_usage_json(prompt_len, gen_ids.len(), 0, Some(reasoning_tokens));
+        if stream {
+            let mut delta_fields = String::from(r#""role":"assistant""#);
+            if !parsed.reasoning.is_empty() {
+                delta_fields.push_str(&format!(
+                    r#","reasoning_content":"{}""#,
+                    json_escape(&parsed.reasoning)
+                ));
+            }
+            delta_fields.push_str(&format!(
+                r#","content":"{}""#,
+                json_escape(&parsed.content)
+            ));
+            let usage_chunk = if include_usage {
+                format!(
+                    "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
+                     \"choices\":[],\"usage\":{usage_json}}}\n\n"
+                )
+            } else {
+                String::new()
+            };
+            let sse = format!(
+                "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
+                 \"choices\":[{{\"index\":0,\"delta\":{{{delta_fields}}},\"logprobs\":{{\"content\":{content_lp}}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
+                 \"choices\":[{{\"index\":0,\"delta\":{{}},\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
+                 {usage_chunk}data: [DONE]\n\n",
+            );
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+        }
+        let resp_body = format!(
+            "{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\
+             \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"logprobs\":{{\"content\":{content_lp}}},\"finish_reason\":\"{finish_reason}\"}}],\
+             \"usage\":{usage_json}}}",
+            json_escape(&parsed.content),
+            json_escape(&parsed.reasoning),
+        );
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+    }
+
     let stream_rx = match submit_chat_cancellable(
         backend,
         &root,
@@ -5527,14 +6070,22 @@ fn handle_parsed_chat<B: EngineBackend>(
     )
 }
 
+/// Why the engine did not take a request. Without memory for more context it stays like that for up to 30 s.
+fn refused_text(rc: i32, busy: &'static str) -> &'static str {
+    if rc == ffi::DS41_ERR_OOM_FLOOR { "not enough free memory for this request right now, try again in a minute" } else { busy }
+}
+
 fn submit_error_anthropic(submit_rc: i32) -> String {
     if submit_rc == ffi::DS41_ERR_INVALID_ARG {
         let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request or unsupported top_p/top_k with temperature > 0"}}"#;
         return http_json_error("400 Bad Request", msg);
     }
     if submit_rc == ffi::DS41_ERR_ADMISSION || submit_rc == ffi::DS41_ERR_OOM_FLOOR {
-        let msg = r#"{"type":"error","error":{"type":"overloaded_error","message":"engine busy"}}"#;
-        return http_json_error("529 Overloaded", msg);
+        let msg = format!(
+            r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
+            refused_text(submit_rc, "engine busy")
+        );
+        return http_json_error("529 Overloaded", &msg);
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -5589,6 +6140,18 @@ fn handle_anthropic_count_tokens(
         Err(err) => return anthropic_invalid_error(&format!("invalid JSON: {err}")),
     };
     handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled)
+}
+
+/// The answer to a messages request that was not submitted, or nothing if the client is gone.
+fn submit_failure_anthropic(error: GenerationError) -> Option<String> {
+    match error {
+        GenerationError::Disconnected | GenerationError::Cancelled | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => None,
+        GenerationError::EngineError(rc) => Some(submit_error_anthropic(rc)),
+        other => {
+            let msg = format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#, json_escape(&other.message()));
+            Some(http_json_error("500 Internal Server Error", &msg))
+        }
+    }
 }
 
 fn handle_parsed_anthropic_messages<B: EngineBackend>(
@@ -5665,33 +6228,19 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let submit_res = if submit_opts.is_default() {
-        if images.is_empty() {
-            backend.submit_request(&params, prompt_ids)
-        } else {
-            backend.submit_request_vl(&params, prompt_ids, images)
-        }
-    } else {
-        backend
-            .submit_request_full_cancellable(
-                &params,
-                prompt_ids,
-                images,
-                submit_opts,
-                None,
-                generation_timeout(stream),
-                disconnected,
-            )
-            .map_err(|err| match err {
-                GenerationError::EngineError(rc) => rc,
-                GenerationError::Disconnected | GenerationError::Cancelled => ffi::DS41_ERR_CANCELLED,
-                _ => ffi::DS41_ERR_INTERNAL,
-            })
-    };
+    let submit_res = backend
+        .submit_request_full_cancellable(
+            &params,
+            prompt_ids,
+            images,
+            submit_opts,
+            None,
+            generation_timeout(stream),
+            disconnected,
+        );
     let stream_rx = match submit_res {
         Ok(s) => s,
-        Err(ffi::DS41_ERR_CANCELLED) => return String::new(),
-        Err(submit_rc) => return submit_error_anthropic(submit_rc),
+        Err(error) => return submit_failure_anthropic(error).unwrap_or_default(),
     };
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
@@ -5827,7 +6376,8 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
          ds41_prefix_gate_redirects_total{{reason=\"exact_hit_not_prompt_end\"}} {}\n\
          ds41_prefix_gate_redirects_total{{reason=\"provenance_below_hit\"}} {}\n\
          ds41_prefix_gate_redirects_total{{reason=\"small_continuation\"}} {}\n\
-         ds41_prefix_gate_redirects_total{{reason=\"cold_final_chunk_class\"}} {}\n",
+         ds41_prefix_gate_redirects_total{{reason=\"cold_final_chunk_class\"}} {}\n\
+         ds41_prefix_gate_redirects_total{{reason=\"other\"}} {}\n",
         p.exact_hits,
         p.ckpt_hits,
         p.resume_hits,
@@ -5841,6 +6391,10 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
         p.gate_provenance,
         p.gate_small_continuation,
         p.gate_cold_final_chunk,
+        // The two reasons of requests with images have no counter of their own; the total counts them.
+        p.gate_redirects.saturating_sub(
+            p.gate_not_prompt_end + p.gate_provenance + p.gate_small_continuation + p.gate_cold_final_chunk,
+        ),
     )
 }
 
@@ -6021,7 +6575,16 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) {
     let has_tools = request_has_tools_enabled(&root);
-    if !json_bool_or(&root, "stream", false) {
+    let logprobs_needs_handler = match root.get("logprobs") {
+        None | Some(JsonVal::Null) | Some(JsonVal::Bool(false)) => false,
+        Some(_) => true,
+    };
+    let top_logprobs_invalid = match root.get("top_logprobs") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Num(n)) => !n.parse::<i64>().is_ok_and(|v| (0..=20).contains(&v)),
+        Some(_) => true,
+    };
+    if !json_bool_or(&root, "stream", false) || logprobs_needs_handler || top_logprobs_invalid {
         let response = handle_parsed_chat(backend, tokenizer, root, disconnected);
         let _ = tcp.write_all(response.as_bytes());
         return;
@@ -6144,7 +6707,6 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut sent_role = false;
     let mut sse_buf = String::with_capacity(512);
     let finish_reason_code: u8;
-    let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
     let keepalive = sse_keepalive_interval();
     let mut next_keepalive = keepalive.map(|d| Instant::now() + d);
 
@@ -6326,6 +6888,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     } else {
         "length"
     };
+    let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
     let tail = format!(
         "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
          \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
@@ -6474,35 +7037,22 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let submit_res = if submit_opts.is_default() {
-        if images.is_empty() {
-            backend.submit_request(&params, prompt_ids)
-        } else {
-            backend.submit_request_vl(&params, prompt_ids, images)
-        }
-    } else {
-        backend
-            .submit_request_full_cancellable(
-                &params,
-                prompt_ids,
-                images,
-                submit_opts,
-                None,
-                generation_timeout(true),
-                disconnected,
-            )
-            .map_err(|err| match err {
-                GenerationError::EngineError(rc) => rc,
-                GenerationError::Disconnected | GenerationError::Cancelled => ffi::DS41_ERR_CANCELLED,
-                _ => ffi::DS41_ERR_INTERNAL,
-            })
-    };
+    let submit_res = backend
+        .submit_request_full_cancellable(
+            &params,
+            prompt_ids,
+            images,
+            submit_opts,
+            None,
+            generation_timeout(true),
+            disconnected,
+        );
     let mut stream = match submit_res {
         Ok(s) => s,
-        Err(ffi::DS41_ERR_CANCELLED) => return,
-        Err(submit_rc) => {
-            let resp = submit_error_anthropic(submit_rc);
-            let _ = tcp.write_all(resp.as_bytes());
+        Err(error) => {
+            if let Some(resp) = submit_failure_anthropic(error) {
+                let _ = tcp.write_all(resp.as_bytes());
+            }
             return;
         }
     };
@@ -6793,8 +7343,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     } else {
         ("max_tokens", String::new())
     };
+    let final_input_usage = anthropic_input_usage_fields(prompt_len, cached_prompt_tokens(stream.prefix(), prompt_len));
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{final_input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -7126,6 +7677,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
     let ffi::PromptLogprobsOutput {
         logprobs: lps,
         next_token: next_opt,
+        ..
     } = match backend.eval_prompt_logprobs_ex(
         prompt_ids.clone(),
         opts,
@@ -7156,8 +7708,9 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
                 r#"{"error":{"type":"not_implemented","message":"loaded engine does not support prompt logprobs"}}"#,
             ));
         }
-        Err(GenerationError::EngineError(ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR)) => {
-            return Some(http_json_error("503 Service Unavailable", r#"{"error":"engine busy"}"#));
+        Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
+            let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
+            return Some(http_json_error("503 Service Unavailable", &msg));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -7547,8 +8100,6 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             return;
         }
     };
-    let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
-
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -7598,7 +8149,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
              \"choices\":[{{\"index\":0,\"text\":\"{}\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\
              \"usage\":{}}}",
             json_escape(&final_text),
-            openai_usage_json(prompt_len, gen.completion_tokens, cached_tokens, None),
+            openai_usage_json(prompt_len, gen.completion_tokens, cached_prompt_tokens(gen.prefix, prompt_len), None),
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -7721,6 +8272,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
          \"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
     );
     if include_usage {
+        let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
         let _ = write!(
             tail,
             "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\
@@ -8062,12 +8614,12 @@ fn step_chunked_decoder(
         match *state {
             ChunkDecodeState::SizeLine => {
                 let rem = &buf[cursor..];
-                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
-                    if rem.len() > 8192 {
-                        break Err(HttpReadError::BadRequest("chunk size line too long"));
-                    }
-                    break Ok(false);
-                };
+                let pos = rem.windows(2).position(|w| w == b"\r\n");
+                // The last byte so far may be the CR of the line end.
+                if pos.unwrap_or(rem.len().saturating_sub(1)) > 8192 {
+                    break Err(HttpReadError::BadRequest("chunk size line too long"));
+                }
+                let Some(pos) = pos else { break Ok(false) };
                 let line_bytes = &rem[..pos];
                 let size_part = match line_bytes.iter().position(|&b| b == b';') {
                     Some(semi) => &line_bytes[..semi],
@@ -8138,12 +8690,11 @@ fn step_chunked_decoder(
             }
             ChunkDecodeState::Trailers => {
                 let rem = &buf[cursor..];
-                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
-                    if rem.len() > 16384 {
-                        break Err(HttpReadError::BadRequest("chunked trailer line too long"));
-                    }
-                    break Ok(false);
-                };
+                let pos = rem.windows(2).position(|w| w == b"\r\n");
+                if pos.unwrap_or(rem.len().saturating_sub(1)) > 16384 {
+                    break Err(HttpReadError::BadRequest("chunked trailer line too long"));
+                }
+                let Some(pos) = pos else { break Ok(false) };
                 cursor += pos + 2;
                 if pos == 0 {
                     *state = ChunkDecodeState::Done;
@@ -8170,8 +8721,9 @@ fn read_full_http_request_inner<R: Read>(
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
     let deadline = Instant::now() + timeout;
-    let mut raw: Vec<u8> = Vec::with_capacity(16384);
-    let mut chunk = [0u8; 8192];
+    let mut last_timeout_set: Option<Instant> = None;
+    let mut raw: Vec<u8> = Vec::with_capacity(65536);
+    let mut chunk = [0u8; 65536];
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
     let mut is_chunked = false;
@@ -8182,13 +8734,21 @@ fn read_full_http_request_inner<R: Read>(
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
 
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
             return Err(HttpReadError::TimedOut);
         };
         if remaining.is_zero() {
             return Err(HttpReadError::TimedOut);
         }
-        set_timeout(stream, remaining.max(Duration::from_millis(1)));
+        let need_timeout_update = match last_timeout_set {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= Duration::from_millis(250) || remaining <= Duration::from_millis(500),
+        };
+        if need_timeout_update {
+            set_timeout(stream, remaining.max(Duration::from_millis(1)));
+            last_timeout_set = Some(now);
+        }
         let n = match stream.read(&mut chunk) {
             Ok(0) => {
                 if raw.is_empty() {
@@ -8215,31 +8775,37 @@ fn read_full_http_request_inner<R: Read>(
         };
         wire_bytes_read = wire_bytes_read.saturating_add(n);
         if is_chunked {
-            if wire_bytes_read > max_chunked_wire {
-                return Err(HttpReadError::PayloadTooLarge);
-            }
             let hend = header_end.unwrap();
             chunk_buf.extend_from_slice(&chunk[..n]);
-            if step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)? {
+            let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)?;
+            // Bytes behind the end of the request don't count.
+            if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            if done {
                 raw.truncate(hend);
                 raw.extend_from_slice(&decoded_body);
                 break;
             }
             continue;
         }
-        if raw.len() + n > max_bytes {
-            return Err(HttpReadError::PayloadTooLarge);
-        }
+        // Bytes behind the end of the request don't count.
+        let n = header_end.map_or(n, |hend| n.min(hend + content_len - raw.len()));
         let scan_from = raw.len().saturating_sub(3);
         raw.extend_from_slice(&chunk[..n]);
         if header_end.is_none() {
             if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let hend = scan_from + pos + 4;
+                if hend > max_bytes {
+                    return Err(HttpReadError::PayloadTooLarge);
+                }
                 header_end = Some(hend);
                 let mut expect_continue = false;
                 let mut parsed_cl: Option<usize> = None;
                 let mut has_te = false;
                 let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                // HTTP/1.0 has no interim answers: such a client would take one for the answer.
+                let http10 = hdr_str.lines().next().is_some_and(|l| l.trim_end().ends_with("HTTP/1.0"));
                 for line in hdr_str.lines().skip(1) {
                     if let Some((name, value)) = line.split_once(':') {
                         let key = name.trim();
@@ -8276,7 +8842,7 @@ fn read_full_http_request_inner<R: Read>(
                         } else if key.eq_ignore_ascii_case("expect")
                             && value.trim().eq_ignore_ascii_case("100-continue")
                         {
-                            expect_continue = true;
+                            expect_continue = !http10;
                         }
                     }
                 }
@@ -8287,13 +8853,17 @@ fn read_full_http_request_inner<R: Read>(
                 }
                 if is_chunked {
                     chunk_buf = raw.split_off(hend);
-                    if step_chunked_decoder(
+                    let done = step_chunked_decoder(
                         &mut chunk_buf,
                         &mut decoded_body,
                         &mut chunk_state,
                         hend,
                         max_bytes,
-                    )? {
+                    )?;
+                    if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
+                        return Err(HttpReadError::PayloadTooLarge);
+                    }
+                    if done {
                         raw.extend_from_slice(&decoded_body);
                         break;
                     }
@@ -8306,9 +8876,15 @@ fn read_full_http_request_inner<R: Read>(
                 if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
                     return Err(HttpReadError::PayloadTooLarge);
                 }
+                let need = (hend + content_len).saturating_sub(raw.len());
+                if need > 0 {
+                    raw.reserve(need);
+                }
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
+            } else if raw.len() > max_bytes {
+                return Err(HttpReadError::PayloadTooLarge);
             }
         }
         if let Some(hend) = header_end {
@@ -8333,6 +8909,11 @@ fn read_full_http_request_tcp(stream: &mut TcpStream) -> Result<String, HttpRead
         },
         |s, rem| {
             let _ = s.set_read_timeout(Some(rem));
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                posix_shutdown::set_tcp_quickack(s.as_raw_fd());
+            }
         },
         READ_TIMEOUT,
         MAX_REQ_BYTES,
@@ -8553,6 +9134,16 @@ fn peer_closed(stream: &TcpStream) -> bool {
 }
 
 fn main() {
+    // Keep glibc M_MMAP_THRESHOLD at 1 MiB so multi-MB vision/request buffers return
+    // directly to the OS via munmap() instead of stranding 0.5-1.6 GiB in per-thread arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        let _ = mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    }
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
         Ok(c) => c,
@@ -8565,6 +9156,10 @@ fn main() {
     if !cli.is_worker_mode() {
         if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
             eprintln!("ds41-serve: {err}");
+            std::process::exit(2);
+        }
+        if !cli.has_vocabulary(None) {
+            eprintln!("ds41-serve: rank 0 needs --tokenizer <tokenizer.json of the checkpoint>");
             std::process::exit(2);
         }
     }
@@ -8611,6 +9206,10 @@ fn main() {
         eprintln!("ds41-serve: {err}");
         std::process::exit(2);
     }
+    if !cli.has_vocabulary(Some(is_scaffold_engine(&info, &cli.lib_path))) {
+        eprintln!("ds41-serve: this engine runs the real model and needs --tokenizer <tokenizer.json of the checkpoint>");
+        std::process::exit(2);
+    }
     if cli.glp_dual_model && !engine.supports_per_req_glp() {
         eprintln!(
             "ds41-serve: --glp-dual-model / --glp-model-name requires a libds41_fast.so with DS41_CAP_PER_REQ_GLP"
@@ -8645,7 +9244,7 @@ fn main() {
                 std::process::exit(1);
             }),
         None => {
-            eprintln!("ds41-serve: --tokenizer not provided; using builtin fallback tokenizer");
+            eprintln!("ds41-serve: --tokenizer not provided; using the built-in test vocabulary");
             tokenizer1214::BpeTokenizer1214::builtin_fallback()
         }
     });
@@ -8690,6 +9289,9 @@ fn main() {
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    // Pin Rank-0 main TCP accept & responses-sweep loop to A725 so it never preempts X925 engine cores.
+    #[cfg(unix)]
+    posix_shutdown::pin_current_thread_a725();
     let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
     let limits = responses::store().limits();
@@ -8739,11 +9341,17 @@ fn main() {
         let tok = Arc::clone(&tokenizer);
         let allow_remote_bind = cli.allow_remote_bind;
         let spawned = std::thread::Builder::new().spawn(move || {
+            #[cfg(unix)] posix_shutdown::pin_current_thread_a725();
             let _conn_guard = conn_guard;
             let mut s = stream;
             // Disable Nagle immediately on every accepted client socket so TTFT & SSE
             // chunks never incur 40 ms delayed-ACK stalls!
             let _ = s.set_nodelay(true);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                posix_shutdown::set_tcp_quickack(s.as_raw_fd());
+            }
             if let Err(err) = s.set_read_timeout(Some(READ_TIMEOUT)) {
                 eprintln!("ds41-serve: cannot set socket read timeout: {err}");
                 return;
@@ -8915,6 +9523,69 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(!named.contains("\"Y\""));
         assert_eq!(named, encode(r#"{"type":"tool","name":"X"}"#).unwrap());
         assert!(encode(r#"{"type":"tool","name":"unknown"}"#).is_err());
+        // Without a type, a name still asks for that tool, here and where a response format is checked.
+        for choice in [r#"{"name":"X"}"#, r#"{"function":{"name":"X"}}"#] {
+            assert_eq!(encode(choice).unwrap(), named);
+            assert!(is_mandatory_tool_choice(&parse_json(&format!(r#"{{"tool_choice":{choice}}}"#)).unwrap()));
+        }
+        assert_eq!(encode("{}").unwrap(), encode(r#""auto""#).unwrap());
+        assert!(!is_mandatory_tool_choice(&parse_json(r#"{"tool_choice":{}}"#).unwrap()));
+    }
+
+    /// tool_choice also holds for the tools that system and developer messages declare.
+    #[test]
+    fn tool_choice_covers_the_tools_of_messages() {
+        let encode = |choice: &str, first: &str, tools: &str| {
+            let root = parse_json(&format!(r#"{{"messages":[{first}{{"role":"user","content":"A"}},
+                {{"role":"assistant","content":"B","reasoning_content":"because"}},
+                {{"role":"developer","content":"Now","tools":[{{"function":{{"name":"X"}}}},{{"function":{{"name":"Y"}}}}]}},
+                {{"role":"user","content":"Go"}}],"enable_thinking":true,"tool_choice":{choice},"tools":{tools}}}"#)).unwrap();
+            prepare_chat(&root).map(|(_, p, _)| p.text)
+        };
+        let (own, z) = (r#"{"role":"system","content":"S","tools":[{"function":{"name":"X"}}]},"#, r#"[{"function":{"name":"Z"}}]"#);
+        const MUST_X: &str = "MUST call the tool \"X\"";
+        let named = r#"{"type":"function","function":{"name":"X"}}"#;
+
+        let auto = encode(r#""auto""#, "", "null").unwrap();
+        assert!(auto.contains("\"X\"") && auto.contains("\"Y\"") && auto.contains("because"));
+        // As if there were no tools: neither schemas nor the reasoning of earlier turns.
+        for (first, tools) in [("", "null"), (own, z)] {
+            let none = encode(r#""none""#, first, tools).unwrap();
+            assert!(!none.contains("## Tools") && !none.contains("because") && none.contains("Now"), "{none}");
+        }
+        let only = encode(named, "", "null").unwrap();
+        assert!(only.contains("{\"name\": \"X\"}") && !only.contains("\"Y\""));
+        assert_eq!(only.matches(MUST_X).count(), 1);
+        // One line, after the request's tools or, without them, after the last tools.
+        let required = encode(r#""required""#, "", z).unwrap();
+        assert_eq!(required.matches("MUST call").count(), 1);
+        assert!(required.find("MUST call") < required.find("<｜User｜>A") && required.contains("\"Z\""));
+        for tools in ["null", z] {
+            let required = encode(r#""required""#, own, tools).unwrap();
+            assert_eq!(required.matches("MUST call").count(), 1);
+            assert!(required.find("MUST call") > required.find("Now") && !required.contains("\"Z\""));
+        }
+        assert!(encode(r#"{"type":"function","function":{"name":"Q"}}"#, own, z).is_err());
+    }
+
+    /// `python_number` against `repr(float(s))` of Python: numbers half-way between two shortest texts, random
+    /// ones and all sizes. DS41_PYTHON_FLOATS adds a file with a literal and Python's text per line.
+    #[test]
+    fn numbers_are_written_as_python_writes_them() {
+        let mut rows = String::from(
+            "268932996858768.125 268932996858768.12\n1125899906842624.125 1125899906842624.0\n\
+             1125899906842624.375 1125899906842624.5\n-4503599627370497.5 -4503599627370498.0\n\
+             4503599627370498.5 4503599627370498.0\n9007199254740993.0 9007199254740992.0\n\
+             0.0 0.0\n-0.0 -0.0\n1e15 1000000000000000.0\n1e16 1e+16\n12.50 12.5\n0.0001 0.0001\n0.00012 0.00012\n\
+             1.5e-5 1.5e-05\n5e-324 5e-324\n1.7976931348623157e308 1.7976931348623157e+308\n1e400 Infinity\n",
+        );
+        if let Ok(extra) = std::env::var("DS41_PYTHON_FLOATS") {
+            rows.push_str(&std::fs::read_to_string(extra).unwrap());
+        }
+        for row in rows.lines() {
+            let (literal, python) = row.split_once(' ').unwrap();
+            assert_eq!(python_number(literal), python, "{literal}");
+        }
     }
 
     #[test]
@@ -9924,6 +10595,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         .collect();
         let allow_cfg = parse_cli_args(&allow_args).expect("parse --allow-scaffold");
         assert!(allow_cfg.allow_scaffold);
+
+        // The built-in vocabulary has other token IDs than the model: only a test engine may use it.
+        assert!(!base_cfg.has_vocabulary(None) && allow_cfg.has_vocabulary(None));
+        assert!(allow_cfg.has_vocabulary(Some(true)) && !allow_cfg.has_vocabulary(Some(false)));
+        let with_tokenizer: Vec<String> = base_args.iter().cloned().chain(["--tokenizer".into(), "t.json".into()]).collect();
+        assert!(parse_cli_args(&with_tokenizer).unwrap().has_vocabulary(Some(false)));
 
         // Real loaded mock engine ("ds41-fast-mock-v1") must be blocked unless --allow-scaffold is set.
         let lib = default_lib_path();
@@ -11006,6 +11683,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(got[2], 77_777);
         assert_eq!(got[3], 314_159);
         assert_ne!(got[4], got[5], "omitted Anthropic seeds must vary across calls");
+
+        // A messages client that is gone already: nothing is submitted, with default options too, with and without a stream.
+        let gone = handle_anthropic_messages(&cap, tok, r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4}"#, &|| true);
+        assert!(gone.is_empty(), "{gone}");
+        let body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"stream":true}"#;
+        let mut out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&cap, tok, &http_post("/v1/messages", body), &mut out, &|| true));
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(cap.captured_seeds.lock().unwrap().len(), 6);
     }
 
     #[test]
@@ -11126,6 +11812,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         client_t.join().unwrap();
         assert!(got_req.ends_with(body), "got_req={got_req:?}");
 
+        // HTTP/1.0 has no interim answers.
+        let (mut srv10, mut cli10) = socket_pair();
+        cli10.write_all(b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n").unwrap();
+        let client10 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cli10.write_all(b"{}").unwrap();
+            let mut rest = Vec::new();
+            cli10.read_to_end(&mut rest).unwrap();
+            rest
+        });
+        assert!(read_full_http_request_rw(&mut srv10, Duration::from_secs(2), 4096).unwrap().ends_with("{}"));
+        drop(srv10);
+        assert_eq!(client10.join().unwrap(), b"");
+
         let (mut srv2, mut cli2) = socket_pair();
         cli2.write_all(
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 9999\r\n\r\n",
@@ -11177,6 +11877,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(e_adm.contains("\"type\":\"overloaded_error\""), "{e_adm}");
         let e_oom = submit_error_anthropic(ffi::DS41_ERR_OOM_FLOOR);
         assert!(e_oom.starts_with("HTTP/1.1 529 Overloaded"), "{e_oom}");
+        // Memory for more context can be there a moment later, so the client reads that it should try again.
+        let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        assert!(e_chat.starts_with("HTTP/1.1 503 Service Unavailable"), "{e_chat}");
+        assert!(e_oom.contains("try again in a minute") && e_chat.contains("try again in a minute"), "{e_oom} {e_chat}");
+        assert!(!e_adm.contains("try again"), "{e_adm}");
 
         // 3. Thinking block emitted in JSON and thinking_delta emitted in SSE when reasoning is non-empty
         let parsed = dsml_parser::ParsedCompletion {
@@ -11344,15 +12049,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(count_with_think.starts_with("HTTP/1.1 200 OK"), "{count_with_think}");
         assert!(count_with_think.contains("Connection: close\r\n"), "{count_with_think}");
 
-        // 4. max_tokens up to 131072 passes through; > 131072 clamps cleanly to 131072 (and then remaining context)
-        let mid_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 600).unwrap();
-        assert_eq!(mid_oai.max_tokens, 64000);
-        let big_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 601).unwrap();
-        assert_eq!(big_oai.max_tokens, 131072);
-        let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":200000}"#).unwrap(), 602).unwrap();
-        assert_eq!(big_comp.max_tokens, 131072);
-        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 603).unwrap();
-        assert_eq!(big_anth.max_tokens, 131072);
+        // 4. max_tokens up to 262144 passes through; > 262144 clamps cleanly to 262144
+        let mid_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 600).unwrap();
+        assert_eq!(mid_oai.max_tokens, 200000);
+        let big_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":300000}"#).unwrap(), 601).unwrap();
+        assert_eq!(big_oai.max_tokens, 262144);
+        let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":300000}"#).unwrap(), 602).unwrap();
+        assert_eq!(big_comp.max_tokens, 262144);
+        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":300000}"#).unwrap(), 603).unwrap();
+        assert_eq!(big_anth.max_tokens, 262144);
         assert!(parse_chat_req_params(&parse_json(r#"{"max_tokens":0}"#).unwrap(), 604).is_err());
         assert!(parse_anthropic_req_params(&parse_json(r#"{"max_tokens":"64000"}"#).unwrap(), 605).is_err());
         // Clamp to remaining context when max_model_len is tight
@@ -11402,12 +12107,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(!enc_billing.text.contains("\n\nBe concise."), "stray leading newlines: {:?}", enc_billing.text);
         assert!(enc_billing.text.contains("Be concise."));
 
-        // 7. No tools advertised or tool_choice: "none" preserves literal DSML text (no tool_calls!)
+        // 7. No tools advertised or tool_choice: "none": a generated call is dropped, not shown as text.
         let raw_dsml = "thinking\n</think>Here is an example: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
         let no_tools = dsml_parser::parse_completion_with_think(raw_dsml, true, false);
         assert!(no_tools.tool_calls.is_empty());
         assert_eq!(no_tools.reasoning, "thinking\n");
-        assert!(no_tools.content.contains("<｜DSML｜ calls>"), "content={}", no_tools.content);
+        assert_eq!(no_tools.content, "Here is an example:");
         let with_tools = dsml_parser::parse_completion_with_think(raw_dsml, true, true);
         assert_eq!(with_tools.tool_calls.len(), 1);
         assert_eq!(with_tools.tool_calls[0].name, "bash");
@@ -12235,6 +12940,9 @@ sys.stdout.buffer.write(out.tobytes())
         max_model_len: usize,
         steps: Mutex<Vec<Vec<StepResult>>>,
         prefix: Option<ffi::Ds41PrefixInfo>,
+        // Optional post-hold prefix outcome published right before the first batch is delivered
+        // (simulating DS41_PREFIX_INFLIGHT_SHARE hold release).
+        post_hold_prefix: Option<ffi::Ds41PrefixInfo>,
         // Silence before the first batch (a long prefill), delivered by a sender thread.
         first_delay: Option<Duration>,
     }
@@ -12245,6 +12953,7 @@ sys.stdout.buffer.write(out.tobytes())
                 max_model_len: 4096,
                 steps: Mutex::new(streams),
                 prefix: None,
+                post_hold_prefix: None,
                 first_delay: None,
             }
         }
@@ -12300,6 +13009,25 @@ sys.stdout.buffer.write(out.tobytes())
                 guard.remove(0)
             };
             let (tx, rx) = mpsc::sync_channel(batches.len().max(1) + 1);
+            if let Some(post_hold) = self.post_hold_prefix {
+                let live = Arc::new(LivePrefix::new(self.prefix));
+                let live_bg = Arc::clone(&live);
+                let delay = self.first_delay;
+                std::thread::spawn(move || {
+                    if let Some(d) = delay {
+                        std::thread::sleep(d);
+                    }
+                    live_bg.set(post_hold);
+                    for b in batches {
+                        let _ = tx.send(b);
+                    }
+                });
+                return Ok(StepRecv::ScriptedLive {
+                    rx,
+                    finished: false,
+                    prefix: live,
+                });
+            }
             if let Some(delay) = self.first_delay {
                 std::thread::spawn(move || {
                     std::thread::sleep(delay);
@@ -12332,6 +13060,66 @@ sys.stdout.buffer.write(out.tobytes())
             .collect();
         special_spans.sort_unstable();
         encoding1214::EncodedPrompt { text: text.to_string(), special_spans }
+    }
+
+    #[test]
+    fn generated_dsml_call_without_tools_never_reaches_content() {
+        const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n\
+            <｜DSML｜ parameter name=\"script\" string=\"true\">print(\"hello\");</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"n\" string=\"false\">1</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let check = |raw: &dsml_parser::MarkedText, content: &str| {
+            let full = dsml_parser::parse_completion(raw, true, false);
+            assert_eq!((full.reasoning.as_str(), full.content.as_str()), ("plan", content));
+            assert!(full.tool_calls.is_empty() && !full.truncated_tool_call);
+            let segments: Vec<_> =
+                (!content.is_empty()).then(|| dsml_parser::ContentSegment::Text(content.to_string())).into_iter().collect();
+            assert_eq!(full.segments, segments);
+        };
+        let check_stream = |chunks: &mut dyn FnMut(&mut dsml_parser::StreamingDsmlSseState, &mut Vec<dsml_parser::StreamEvent>), content: &str| {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(true, false);
+            let mut events = Vec::new();
+            chunks(&mut st, &mut events);
+            let (mut reasoning, mut text) = (String::new(), String::new());
+            for ev in events {
+                match ev {
+                    dsml_parser::StreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                    dsml_parser::StreamEvent::TextDelta(s) => text.push_str(&s),
+                    other => panic!("tool event without tools: {other:?}"),
+                }
+            }
+            assert_eq!((reasoning.as_str(), text.as_str()), ("plan", content));
+            assert_eq!(st.completed_tool_calls(), 0);
+            assert!(!st.had_truncated_tool_call());
+        };
+
+        // Control tokens: whole, between prose, and cut at every character by the token limit.
+        let mut cases = vec![(format!("plan</think>{CALL}"), ""), (format!("plan</think>Before\n{CALL}\nAfter"), "Before\n\nAfter")];
+        let opener = "<｜DSML｜ calls>".len();
+        cases.extend(
+            CALL.char_indices().filter(|&(i, _)| i >= opener).map(|(i, _)| (format!("plan</think>Before {}", &CALL[..i]), "Before")),
+        );
+        for (raw, content) in &cases {
+            check(&dsml_parser::trusted(raw), content);
+            for step in [1usize, 3, 17, usize::MAX] {
+                let chars: Vec<char> = raw.chars().collect();
+                check_stream(
+                    &mut |st, events| {
+                        let n = chars.chunks(step).len();
+                        for (i, c) in chars.chunks(step).enumerate() {
+                            st.push_str(&c.iter().collect::<String>(), i + 1 == n, &format_non_string_param_json, events);
+                        }
+                    },
+                    content,
+                );
+            }
+        }
+
+        // The same characters spelled with ordinary tokens are the answer's own text and stay.
+        let mut spelled = dsml_parser::trusted("plan</think>");
+        spelled.parts_mut().0.push_str(CALL);
+        check(&spelled, CALL);
+        check_stream(&mut |st, events| st.push(&spelled, true, &format_non_string_param_json, events), CALL);
     }
 
     #[test]
@@ -12369,7 +13157,7 @@ sys.stdout.buffer.write(out.tobytes())
                 true,
             ),
             (
-                "Literal DSML when tools disabled: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+                "Generated call when tools disabled: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
                 false,
                 false,
             ),
@@ -13062,6 +13850,57 @@ sys.stdout.buffer.write(out.tobytes())
         let ok_req = read_full_http_request(&mut std::io::Cursor::new(&dup_ok[..])).unwrap();
         assert_eq!(ok_req.split_once("\r\n\r\n").unwrap().1, "{}");
 
+        // The same bytes pass or fail however the network cuts them: at the size limit with more bytes behind the
+        // request, and with lines between chunks at and above their limits.
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(self.0.len()).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let by_length = |body: usize| {
+            format!("POST / HTTP/1.1\r\nContent-Length: {body}\r\n\r\n{}MORE BYTES", "x".repeat(body))
+        };
+        // A header above the size limit fails, with a body in chunks too, and bytes behind such a body change nothing.
+        let empty = |pad: usize, behind: usize| {
+            format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX: {}\r\n\r\n0\r\n\r\n{}", "x".repeat(pad), "y".repeat(behind))
+        };
+        let limit = 200 + empty(0, 0).len() - 5; // 5 bytes are the end of the body
+        for behind in [0, 9000] {
+            let (fits, too_long) = (empty(200, behind), empty(201, behind));
+            for piece in [1, 7, 4000, 8192] {
+                let read = |wire: &str| {
+                    read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(60), limit)
+                };
+                assert_eq!(read(&fits).map(|r| r.len()), Ok(limit), "{behind} bytes behind, pieces of {piece}");
+                assert_eq!(read(&too_long), Err(HttpReadError::PayloadTooLarge), "{behind} bytes behind, pieces of {piece}");
+            }
+            let (header, body) = fits.split_at(limit);
+            let mut parts = header.as_bytes().chain(body.as_bytes());
+            assert!(read_full_http_request_with_limits(&mut parts, Duration::from_secs(60), limit).is_ok());
+        }
+        let chunked = |size: String, trailer: String| {
+            format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n{trailer}\r\n\r\n")
+        };
+        let head = by_length(10_000).find("\r\n\r\n").unwrap() + 4;
+        let ext = |line: usize| format!("2;{}", "e".repeat(line - 2));
+        for (wire, max, ok) in [
+            (by_length(10_000), head + 10_000, true),
+            (by_length(10_000), head + 9_999, false),
+            (chunked(ext(8192), "t: 1".to_string()), 1 << 20, true),
+            (chunked(ext(8193), "t: 1".to_string()), 1 << 20, false),
+            (chunked("2".to_string(), "t".repeat(16_384)), 1 << 20, true),
+            (chunked("2".to_string(), "t".repeat(16_385)), 1 << 20, false),
+        ] {
+            for piece in [1, 7, 1000, 8192] {
+                let got = read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(60), max);
+                assert_eq!(got.is_ok(), ok, "{} bytes in pieces of {piece}: {:?}", wire.len(), got.err());
+            }
+        }
+
         // 5. Chunked payload exceeding max_bytes rejected with PayloadTooLarge (413)
         let big_chunk = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n200\r\n";
         assert_eq!(
@@ -13598,6 +14437,99 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     #[test]
+    fn post_hold_cached_tokens_propagate_across_chat_completions_and_anthropic() {
+        let tok = default_fallback_tokenizer();
+        let cold_admit = Some(ffi::Ds41PrefixInfo { kind: 0, reused_tokens: 0, prompt_tokens: 0, reserved: 0 });
+        let held_reuse = Some(ffi::Ds41PrefixInfo { kind: 3, reused_tokens: 5, prompt_tokens: 0, reserved: 0 });
+        let make_backend = || {
+            let mut b = scripted_hello(cold_admit, Some(Duration::from_millis(10)));
+            b.post_hold_prefix = held_reuse;
+            b
+        };
+
+        // 1. OpenAI Chat Completions (stream + non-stream)
+        let mut out_oai_sse = Vec::new();
+        with_keepalive_ms(Some(0), || {
+            assert!(try_serve_openai_chat_live(&make_backend(), tok, OAI_STREAM_REQ, &mut out_oai_sse, &|| false));
+        });
+        let raw_oai_sse = String::from_utf8(out_oai_sse).unwrap();
+        let oai_usage_chunk = sse_payloads(&raw_oai_sse)
+            .into_iter()
+            .filter(|(_, d)| d.contains("\"usage\""))
+            .map(|(_, d)| parse_json(&d).unwrap())
+            .next()
+            .expect("chat usage chunk");
+        assert_eq!(usage_num(&oai_usage_chunk, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+
+        let mut out_oai_json = Vec::new();
+        assert!(try_serve_openai_chat_live(&make_backend(), tok, OAI_JSON_REQ, &mut out_oai_json, &|| false));
+        let raw_oai_json = String::from_utf8(out_oai_json).unwrap();
+        let oai_root = parse_json(raw_oai_json.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&oai_root, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+
+        // 2. OpenAI Legacy Completions (stream with include_usage + non-stream)
+        let cmpl_stream_body = r#"{"model":"x","prompt":"hello world from cohorra","max_tokens":16,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}"#;
+        let cmpl_json_body = r#"{"model":"x","prompt":"hello world from cohorra","max_tokens":16,"temperature":0,"stream":false}"#;
+        let mut out_cmpl_sse = Vec::new();
+        with_keepalive_ms(Some(0), || {
+            serve_parsed_openai_completions_live(&make_backend(), tok, parse_json(cmpl_stream_body).unwrap(), &mut out_cmpl_sse, &|| false);
+        });
+        let raw_cmpl_sse = String::from_utf8(out_cmpl_sse).unwrap();
+        let cmpl_usage_chunk = sse_payloads(&raw_cmpl_sse)
+            .into_iter()
+            .filter(|(_, d)| d.contains("\"usage\""))
+            .map(|(_, d)| parse_json(&d).unwrap())
+            .next()
+            .expect("completions usage chunk");
+        assert_eq!(usage_num(&cmpl_usage_chunk, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+
+        let mut out_cmpl_json = Vec::new();
+        serve_parsed_openai_completions_live(&make_backend(), tok, parse_json(cmpl_json_body).unwrap(), &mut out_cmpl_json, &|| false);
+        let raw_cmpl_json = String::from_utf8(out_cmpl_json).unwrap();
+        let cmpl_root = parse_json(raw_cmpl_json.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&cmpl_root, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+
+        // 3. Anthropic Messages (stream message_delta + non-stream)
+        let mut out_anth_sse = Vec::new();
+        with_keepalive_ms(Some(0), || {
+            assert!(try_serve_anthropic_messages_live(&make_backend(), tok, ANTH_STREAM_REQ, &mut out_anth_sse, &|| false));
+        });
+        let raw_anth_sse = String::from_utf8(out_anth_sse).unwrap();
+        let evs = sse_payloads(&raw_anth_sse);
+        let start = parse_json(&evs.iter().find(|(e, _)| e == "message_start").unwrap().1).unwrap();
+        let prompt_len = usage_num(&start, &["message", "usage", "input_tokens"]);
+        assert_eq!(usage_num(&start, &["message", "usage", "cache_read_input_tokens"]), 0);
+        let delta = parse_json(&evs.iter().find(|(e, _)| e == "message_delta").unwrap().1).unwrap();
+        assert_eq!(usage_num(&delta, &["usage", "cache_read_input_tokens"]), 5);
+        assert_eq!(usage_num(&delta, &["usage", "input_tokens"]), prompt_len - 5);
+
+        let mut out_anth_json = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&make_backend(), tok, ANTH_JSON_REQ, &mut out_anth_json, &|| false));
+        let raw_anth_json = String::from_utf8(out_anth_json).unwrap();
+        let anth_root = parse_json(raw_anth_json.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&anth_root, &["usage", "cache_read_input_tokens"]), 5);
+        assert_eq!(usage_num(&anth_root, &["usage", "input_tokens"]), prompt_len - 5);
+
+        // 4. Engine completed_prefix_ring preserves ds41_engine_prefix_info after 1-token completion.
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&eng), 0);
+        let mut params = parse_chat_req_params(
+            &parse_json(r#"{"temperature":0,"max_tokens":1}"#).unwrap(),
+            NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
+        ).unwrap();
+        let s1 = driver.submit_request(&params, vec![0, 21, 22, 23, 24, 25]).unwrap();
+        let _ = run_stream_to_completion_with_limits(s1, 20, Duration::from_secs(2), &|| false).unwrap();
+        let req2 = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        params.request_id = req2;
+        let s2 = driver.submit_request(&params, vec![0, 21, 22, 23, 24, 99]).unwrap();
+        let r2 = run_stream_to_completion_with_limits(s2, 20, Duration::from_secs(2), &|| false).unwrap();
+        assert_eq!(r2.prefix.expect("req2 prefix").reused_tokens, 5);
+        // Even after req2 finished and was erased from engine->reqs, prefix_info stays queryable.
+        let after = eng.prefix_info(req2).expect("completed_prefix_ring hit");
+        assert_eq!((after.kind, after.reused_tokens, after.prompt_tokens), (ffi::DS41_PREFIX_KIND_CKPT, 5, 6));
+    }
+
+    #[test]
     fn anthropic_stream_pings_while_prefill_is_silent() {
         let tok = default_fallback_tokenizer();
         let backend = scripted_hello(None, Some(Duration::from_millis(450)));
@@ -13680,6 +14612,11 @@ sys.stdout.buffer.write(out.tobytes())
     fn driver_reports_prefix_info_and_prefix_metrics_from_the_library() {
         let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         assert!(eng.prefix_stats().is_some(), "mock exports ds41_engine_prefix_stats");
+        // Every redirect has a row: those without a counter of their own are what the total has left.
+        let rows = format_prefix_prometheus(&ffi::Ds41PrefixStats {
+            gate_redirects: 9, gate_not_prompt_end: 1, gate_provenance: 2, gate_cold_final_chunk: 3, ..Default::default()
+        });
+        assert!(rows.ends_with("reason=\"cold_final_chunk_class\"} 3\nds41_prefix_gate_redirects_total{reason=\"other\"} 3\n"), "{rows}");
         let driver = EngineDriver::with_coalesce_us(eng, 0);
         let mut params = parse_chat_req_params(
             &parse_json(r#"{"temperature":0,"max_tokens":2}"#).unwrap(),
@@ -14780,6 +15717,7 @@ sys.stdout.buffer.write(out.tobytes())
                 Ok(ffi::PromptLogprobsOutput {
                     logprobs: vec![f32::NAN, f32::NAN, -1.0],
                     next_token: Some((42, -0.5)),
+                    top_logprobs: Vec::new(),
                 })
             }
             fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
@@ -16130,5 +17068,212 @@ sys.stdout.buffer.write(out.tobytes())
         }
 
         let _ = std::fs::remove_file(&glp_path);
+    }
+
+    #[test]
+    fn test_chat_completions_logprobs_validation_parsing_stops_bytes_and_stream_usage() {
+        struct ScriptedLogprobsBackend {
+            seq: Vec<(i32, f32, Vec<(i32, f32)>)>,
+            cursor: std::sync::atomic::AtomicUsize,
+        }
+        impl ScriptedLogprobsBackend {
+            fn new(seq: Vec<(i32, f32, Vec<(i32, f32)>)>) -> Self {
+                Self {
+                    seq,
+                    cursor: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+        impl EngineBackend for ScriptedLogprobsBackend {
+            fn max_model_len(&self) -> usize {
+                4096
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+                ffi::Ds41Metrics::default()
+            }
+            fn grammar_enabled(&self) -> bool {
+                true
+            }
+            fn submit_request<'a>(
+                &'a self,
+                _params: &ffi::Ds41ReqParams,
+                _prompt_ids: Vec<i32>,
+            ) -> Result<StepRecv<'a>, i32> {
+                Err(ffi::DS41_ERR_NOT_FOUND)
+            }
+            fn eval_prompt_logprobs_topk_ex(
+                &self,
+                prompt_ids: Vec<i32>,
+                _opts: ffi::Ds41SubmitOpts,
+                _want_next: bool,
+                top_k: i32,
+                _timeout: Duration,
+                _disconnected: &dyn Fn() -> bool,
+            ) -> PromptLogprobsResult {
+                let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
+                let next = self.seq.get(idx).cloned();
+                let (next_token, tops) = match next {
+                    Some((tid, lp, mut t)) => {
+                        t.truncate(top_k.max(0) as usize);
+                        (Some((tid, lp)), t)
+                    }
+                    None => (None, Vec::new()),
+                };
+                Ok(ffi::PromptLogprobsOutput {
+                    logprobs: vec![-0.5; prompt_ids.len()],
+                    next_token,
+                    top_logprobs: tops,
+                })
+            }
+        }
+
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+        let think_end = tok
+            .special_token_id(encoding1214::THINK_END)
+            .expect("fallback tokenizer defines THINK_END");
+        let byte_tok = |b: u8| -> i32 { (b as i32) + 10 };
+
+        // 1. Non-boolean logprobs MUST NOT bypass validation on stream=true through serve_parsed_openai_chat_live
+        {
+            let backend = ScriptedLogprobsBackend::new(Vec::new());
+            let body = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":"yes","temperature":0,"max_tokens":4}"#;
+            let root = parse_json(body).unwrap();
+            let mut wire = Vec::new();
+            serve_parsed_openai_chat_live(&backend, &tok, root, None, &mut wire, &|| false);
+            let resp = String::from_utf8(wire).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "non-bool logprobs on stream=true must 400: {resp}");
+            assert!(resp.contains("logprobs"), "{resp}");
+        }
+
+        // 2. Honest fail-closed 400 validation for unsupported combinations with logprobs=true
+        {
+            let _js_guard = json_schema::TestJsonSchemaGuard::set(true);
+            let backend = ScriptedLogprobsBackend::new(Vec::new());
+            let bad_cases = [
+                (
+                    "temperature > 0",
+                    r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"logprobs":true,"temperature":0.7,"max_tokens":4}"#,
+                    "temperature",
+                ),
+                (
+                    "response_format grammar",
+                    r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"logprobs":true,"temperature":0,"max_tokens":4,"response_format":{"type":"json_object"}}"#,
+                    "response_format",
+                ),
+                (
+                    "tools",
+                    r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"logprobs":true,"temperature":0,"max_tokens":4,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+                    "tools",
+                ),
+                (
+                    "max_tokens > 64",
+                    r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"logprobs":true,"temperature":0,"max_tokens":65}"#,
+                    "max_tokens",
+                ),
+            ];
+            for (label, req_json, expected_param) in bad_cases {
+                let resp = handle_chat_completions(&backend, &tok, req_json, &|| false);
+                assert!(
+                    resp.starts_with("HTTP/1.1 400 Bad Request"),
+                    "{label} must fail closed with 400: {resp}"
+                );
+                assert!(resp.contains(expected_param), "{label} missing param {expected_param}: {resp}");
+            }
+        }
+
+        // 3. Thinking mode + dsml_parser::parse_completion: never leak </think> into content
+        {
+            // Emits: 'r', </think>, 'o', 'k'
+            let seq = vec![
+                (byte_tok(b'r'), -0.1, vec![(byte_tok(b'r'), -0.1)]),
+                (think_end, -0.2, vec![(think_end, -0.2)]),
+                (byte_tok(b'o'), -0.3, vec![(byte_tok(b'o'), -0.3)]),
+                (byte_tok(b'k'), -0.4, vec![(byte_tok(b'k'), -0.4)]),
+            ];
+            let backend = ScriptedLogprobsBackend::new(seq);
+            let req = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"thinking":true,"logprobs":true,"top_logprobs":1,"temperature":0,"max_tokens":4}"#;
+            let resp = handle_chat_completions(&backend, &tok, req, &|| false);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let j = parse_json(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let msg = j.get("choices").unwrap().as_arr().unwrap()[0].get("message").unwrap();
+            assert_eq!(msg.get("reasoning_content").and_then(JsonVal::as_str), Some("r"));
+            assert_eq!(msg.get("content").and_then(JsonVal::as_str), Some("ok"));
+            assert!(!msg.get("content").unwrap().as_str().unwrap().contains("</think>"));
+            let usage = j.get("usage").unwrap();
+            assert_eq!(usage.get("completion_tokens").and_then(JsonVal::as_f64), Some(4.0));
+            assert_eq!(
+                usage.get("completion_tokens_details").and_then(|d| d.get("reasoning_tokens")).and_then(JsonVal::as_f64),
+                Some(2.0)
+            );
+        }
+
+        // 4. Stop sequence truncates content, lp_entries, and usage.completion_tokens consistently
+        {
+            // Emits: 'h', 'i', 'X', 'Y' with stop=["X"] -> keeps only 'h', 'i' (2 tokens)
+            let seq = vec![
+                (byte_tok(b'h'), -0.1, vec![(byte_tok(b'h'), -0.1)]),
+                (byte_tok(b'i'), -0.2, vec![(byte_tok(b'i'), -0.2)]),
+                (byte_tok(b'X'), -0.3, vec![(byte_tok(b'X'), -0.3)]),
+                (byte_tok(b'Y'), -0.4, vec![(byte_tok(b'Y'), -0.4)]),
+            ];
+            let backend = ScriptedLogprobsBackend::new(seq);
+            let req = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"thinking":false,"logprobs":true,"top_logprobs":1,"temperature":0,"max_tokens":4,"stop":["X"]}"#;
+            let resp = handle_chat_completions(&backend, &tok, req, &|| false);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let j = parse_json(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let ch = &j.get("choices").unwrap().as_arr().unwrap()[0];
+            assert_eq!(ch.get("finish_reason").and_then(JsonVal::as_str), Some("stop"));
+            assert_eq!(ch.get("message").unwrap().get("content").and_then(JsonVal::as_str), Some("hi"));
+            let lp_arr = ch.get("logprobs").unwrap().get("content").unwrap().as_arr().unwrap();
+            assert_eq!(lp_arr.len(), 2, "stop token must be truncated from logprobs.content");
+            assert_eq!(
+                j.get("usage").unwrap().get("completion_tokens").and_then(JsonVal::as_f64),
+                Some(2.0),
+                "usage.completion_tokens must match truncated lp_entries"
+            );
+        }
+
+        // 5. Split multi-byte UTF-8 emoji emits exact raw vocab bytes (never U+FFFD [239,191,189])
+        {
+            // UTF-8 for U+1F600 (😀): [0xF0, 0x9F, 0x98, 0x80] = [240, 159, 152, 128]
+            let seq = vec![
+                (byte_tok(0xF0), -0.1, vec![(byte_tok(0xF0), -0.1)]),
+                (byte_tok(0x9F), -0.2, vec![(byte_tok(0x9F), -0.2)]),
+                (byte_tok(0x98), -0.3, vec![(byte_tok(0x98), -0.3)]),
+                (byte_tok(0x80), -0.4, vec![(byte_tok(0x80), -0.4)]),
+            ];
+            let backend = ScriptedLogprobsBackend::new(seq);
+            let req = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"thinking":false,"logprobs":true,"top_logprobs":1,"temperature":0,"max_tokens":4}"#;
+            let resp = handle_chat_completions(&backend, &tok, req, &|| false);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let j = parse_json(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let ch = &j.get("choices").unwrap().as_arr().unwrap()[0];
+            assert_eq!(ch.get("message").unwrap().get("content").and_then(JsonVal::as_str), Some("😀"));
+            let lp_arr = ch.get("logprobs").unwrap().get("content").unwrap().as_arr().unwrap();
+            let expected_bytes = [240.0, 159.0, 152.0, 128.0];
+            for (i, want_b) in expected_bytes.iter().enumerate() {
+                let got_b = lp_arr[i].get("bytes").unwrap().as_arr().unwrap();
+                assert_eq!(got_b.len(), 1, "token {i} must emit 1 raw byte, never 3-byte U+FFFD");
+                assert_eq!(got_b[0].as_f64(), Some(*want_b));
+            }
+        }
+
+        // 6. stream=true respects stream_options.include_usage (omits usage by default, includes when true)
+        {
+            let seq = vec![(byte_tok(b'a'), -0.1, vec![(byte_tok(b'a'), -0.1)])];
+            let b_no = ScriptedLogprobsBackend::new(seq.clone());
+            let req_no = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"thinking":false,"stream":true,"logprobs":true,"top_logprobs":1,"temperature":0,"max_tokens":1}"#;
+            let resp_no = handle_chat_completions(&b_no, &tok, req_no, &|| false);
+            assert!(resp_no.starts_with("HTTP/1.1 200 OK"), "{resp_no}");
+            assert!(!resp_no.contains(r#""usage":"#), "stream without include_usage must omit usage chunk: {resp_no}");
+            assert!(resp_no.contains("data: [DONE]"), "{resp_no}");
+
+            let b_yes = ScriptedLogprobsBackend::new(seq);
+            let req_yes = r#"{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"thinking":false,"stream":true,"stream_options":{"include_usage":true},"logprobs":true,"top_logprobs":1,"temperature":0,"max_tokens":1}"#;
+            let resp_yes = handle_chat_completions(&b_yes, &tok, req_yes, &|| false);
+            assert!(resp_yes.starts_with("HTTP/1.1 200 OK"), "{resp_yes}");
+            assert!(resp_yes.contains(r#""usage":"#), "stream with include_usage=true must emit usage chunk: {resp_yes}");
+            assert!(resp_yes.contains("data: [DONE]"), "{resp_yes}");
+        }
     }
 }

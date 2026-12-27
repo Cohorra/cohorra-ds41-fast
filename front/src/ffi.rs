@@ -157,6 +157,7 @@ pub struct Ds41ReqParams {
 pub struct PromptLogprobsOutput {
     pub logprobs: Vec<f32>,
     pub next_token: Option<(i32, f32)>,
+    pub top_logprobs: Vec<(i32, f32)>,
 }
 
 #[repr(C)]
@@ -328,6 +329,20 @@ type FnPromptLogprobsEx = unsafe extern "C" fn(
     usize,
     *const Ds41SubmitOpts,
     *mut f32,
+    *mut i32,
+    *mut f32,
+    Option<FnCancelCheck>,
+    *mut c_void,
+) -> i32;
+type FnPromptLogprobsTopkEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut f32,
+    *mut i32,
+    *mut f32,
+    i32,
     *mut i32,
     *mut f32,
     Option<FnCancelCheck>,
@@ -550,6 +565,7 @@ pub struct LoadedEngine {
     fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_prompt_logprobs_cancellable: Option<FnPromptLogprobsCancellable>,
     fn_prompt_logprobs_ex: Option<FnPromptLogprobsEx>,
+    fn_prompt_logprobs_topk_ex: Option<FnPromptLogprobsTopkEx>,
     fn_submit_vl: FnSubmitVl,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
@@ -673,6 +689,10 @@ impl LoadedEngine {
                 sym("ds41_engine_prompt_logprobs_ex")
                     .ok()
                     .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsEx>(p));
+            let fn_prompt_logprobs_topk_ex: Option<FnPromptLogprobsTopkEx> =
+                sym("ds41_engine_prompt_logprobs_topk_ex")
+                    .ok()
+                    .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsTopkEx>(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
@@ -775,6 +795,7 @@ impl LoadedEngine {
                 fn_prompt_logprobs,
                 fn_prompt_logprobs_cancellable,
                 fn_prompt_logprobs_ex,
+                fn_prompt_logprobs_topk_ex,
                 fn_submit_vl,
                 fn_cancel,
                 fn_abort_all,
@@ -873,6 +894,17 @@ impl LoadedEngine {
         want_next: bool,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<PromptLogprobsOutput, i32> {
+        self.prompt_logprobs_topk_ex_cancellable(prompt, opts, want_next, 0, cancelled)
+    }
+
+    pub fn prompt_logprobs_topk_ex_cancellable(
+        &self,
+        prompt: &[i32],
+        opts: &Ds41SubmitOpts,
+        want_next: bool,
+        top_k: i32,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<PromptLogprobsOutput, i32> {
         unsafe extern "C" fn check_cancel_atomic(user: *mut c_void) -> c_int {
             if user.is_null() {
                 return 0;
@@ -900,7 +932,30 @@ impl LoadedEngine {
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
-        let rc = if let Some(fe) = self.fn_prompt_logprobs_ex {
+        let top_k_clamped = top_k.clamp(0, 20);
+        let mut top_ids = vec![-1i32; top_k_clamped as usize];
+        let mut top_lps = vec![f32::NAN; top_k_clamped as usize];
+        let rc = if top_k_clamped > 0 {
+            let Some(ft) = self.fn_prompt_logprobs_topk_ex else {
+                return Err(DS41_ERR_NOT_FOUND);
+            };
+            unsafe {
+                ft(
+                    self.eng,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    opts,
+                    lps.as_mut_ptr(),
+                    tok_ptr,
+                    lp_ptr,
+                    top_k_clamped,
+                    top_ids.as_mut_ptr(),
+                    top_lps.as_mut_ptr(),
+                    Some(check_cancel_atomic),
+                    (cancelled as *const std::sync::atomic::AtomicBool).cast_mut().cast::<c_void>(),
+                )
+            }
+        } else if let Some(fe) = self.fn_prompt_logprobs_ex {
             unsafe {
                 fe(
                     self.eng,
@@ -941,9 +996,19 @@ impl LoadedEngine {
             }
         };
         if rc == DS41_OK {
+            let top_logprobs = if top_k_clamped > 0 {
+                top_ids
+                    .into_iter()
+                    .zip(top_lps)
+                    .filter(|(id, lp)| *id >= 0 && lp.is_finite())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Ok(PromptLogprobsOutput {
                 logprobs: lps,
                 next_token: want_next.then_some((next_tok, next_lp)),
+                top_logprobs,
             })
         } else {
             Err(rc)
