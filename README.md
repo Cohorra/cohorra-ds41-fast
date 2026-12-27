@@ -2,9 +2,9 @@
 
 Strictly lossless (`0-ULP`, `TVD = 0.0`, `BINV = 1`) TP=4 inference engine for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on 4× NVIDIA DGX Spark.
 
-**MIT / Apache-2.0** · [cohorra.com](https://cohorra.com) · [Cohorra Volterra](https://cohorra.com/volterra) · [X @Cohorra](https://x.com/Cohorra) · [Founder @zain_alzh](https://x.com/zain_alzh)
+**MIT / Apache-2.0** · [cohorra.com](https://cohorra.com) · [Cohorra Core](https://cohorra.com/core) · [X @Cohorra](https://x.com/Cohorra) · [Founder @zain_alzh](https://x.com/zain_alzh)
 
-> **Built by Cohorra** — Built by **[Cohorra](https://cohorra.com)** to run our 24/7 local agent fleet with zero quantization drift alongside **[Cohorra Volterra](https://cohorra.com/volterra)** (our 222-market neural market model) and **[Cohorra Desk](https://app.cohorra.com)**. Building trading or quant agents? Try **[`@cohorra/mcp`](https://github.com/Cohorra/cohorra-mcp)** (free live sandbox).
+> **Built by Cohorra** — Built by **[Cohorra](https://cohorra.com)** to run our 24/7 local agent fleet with zero quantization drift alongside **[Cohorra Core](https://cohorra.com/core)** (our 222-market neural market model) and **[Cohorra Desk](https://app.cohorra.com)**. Building trading or quant agents? Try **[`@cohorra/mcp`](https://github.com/Cohorra/cohorra-mcp)** (free live sandbox).
 
 Maintained by **[Cohorra](https://github.com/Cohorra)** as a public, **MIT-licensed fork of [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast)** (`v0.18.0` `45a2f1b4c082b6e1d262fb5b69d78c45d9068dd8` plus selective post-`v0.18.0` TP4 safety, display carve-out, and ops cherry-picks from PR #64 / `v0.19.0` `471610fe`, omitting TP1/TP2 NVMe expert-streaming) **incorporating Apache-2.0 adapted components** (see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CREDITS.md`](CREDITS.md)).
 
