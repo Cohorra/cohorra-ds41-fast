@@ -89,11 +89,12 @@ constexpr uint64_t align_up_pow2(uint64_t v, uint64_t align) noexcept {
 }
 
 // Resolves DS41_GB10_DISPLAY_CARVEOUT env override.
-// Default: enabled (true) on Linux aarch64 (GB10 probe still fails closed to 0 bytes safely);
-// explicit "0" / "false" / "off" / "no" disables unconditionally.
+// Default: enabled (true) ONLY on Linux aarch64 (GB10 unified memory SoC; runtime also verifies
+// CU_DEVICE_ATTRIBUTE_INTEGRATED == 1 before RM ioctl); default false on all other targets.
+// Explicit "0" / "false" / "off" / "no" disables unconditionally.
 inline bool resolve_carveout_enabled(const char* env_override) noexcept {
     if (!env_override || env_override[0] == '\0') {
-#if defined(__linux__)
+#if defined(__linux__) && defined(__aarch64__)
         return true;
 #else
         return false;

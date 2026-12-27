@@ -47,6 +47,8 @@
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
+#   DS41_ENGRAM_CACHE_MIB_BY_RANK Optional per-rank CSV (rank0,...,rankN) overriding DS41_ENGRAM_CACHE_MIB
+#                                 per rank (each entry auto or 0..24576; default: unset)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
@@ -71,10 +73,10 @@
 
 set -euo pipefail
 
-VERSION="v0.18.0"
+VERSION="v1.0.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
-HTTP_BIND_HOST="127.0.0.1"
+HTTP_BIND_HOST="${DS41_HTTP_BIND_HOST:-127.0.0.1}"
 HARD_MEM_FLOOR_MIB=3072
 # shellcheck source=cluster_common.sh
 source "$SCRIPT_DIR/cluster_common.sh"
@@ -240,6 +242,8 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
+DS41_WATCHDOG_FLOOR_MIB="${DS41_WATCHDOG_FLOOR_MIB:-$DS41_MIN_FREE_MIB}"
+DS41_ENGRAM_CACHE_MIB_BY_RANK="${DS41_ENGRAM_CACHE_MIB_BY_RANK:-}"
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
@@ -252,6 +256,10 @@ DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 load_hosts_and_ssh
 IFS=',' read -r -a PEER_LIST <<<"$DS41_PEERS"
 IFS=',' read -r -a PEER_LIST_R1 <<<"$DS41_PEERS_RAIL1"
+ENGRAM_CACHE_BY_RANK=()
+if [[ -n "$DS41_ENGRAM_CACHE_MIB_BY_RANK" ]]; then
+  IFS=',' read -r -a ENGRAM_CACHE_BY_RANK <<<"$DS41_ENGRAM_CACHE_MIB_BY_RANK"
+fi
 get_array DS41_EXTRA_ARGS;  EXTRA_ARGS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 get_array DS41_ENV;         ENV_WORDS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 
@@ -321,6 +329,8 @@ validate_config() {
   [[ "$WORLD_SIZE" == 3 || "$DS41_TP3_SWITCHED" == 0 ]] || die "DS41_TP3_SWITCHED=1 needs three nodes, but this start has $WORLD_SIZE (DS41_HOSTS or --world-size)"
   validate_hosts_and_ssh
   validate_peer_list DS41_PEERS "${PEER_LIST[@]}"
+  (( 10#${PEER_LIST[0]##*:} <= 65435 - (WORLD_SIZE - 1) )) \
+    || die "DS41_PEERS: the port of rank 0 is too high, ports up to $((100 + WORLD_SIZE - 1)) above it are used"
   if [[ "$DRY_RUN" == 0 ]]; then
     local addr_kind="RoCE IPv4"
     [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]] && addr_kind="management-LAN IPv4"
@@ -340,7 +350,7 @@ validate_config() {
       || die "DS41_VERBS must be exactly two <ib_dev>:<gid_idx> pairs (got '$DS41_VERBS')"
   fi
   valid_port "$DS41_PORT" || die "DS41_PORT must be 1..65535 (got '$DS41_PORT')"
-  for n in DS41_MAX_SLOTS DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_MIN_FREE_MIB DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT; do
+  for n in DS41_MAX_SLOTS DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_MIN_FREE_MIB DS41_WATCHDOG_FLOOR_MIB DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT; do
     valid_uint "${!n}" || die "$n must be a non-negative decimal integer (got '${!n}')"
   done
   (( DS41_MAX_SLOTS >= 1 && DS41_MAX_SLOTS <= 64 )) \
@@ -353,6 +363,8 @@ validate_config() {
     || die "DS41_MAX_MODEL_LEN cannot exceed DS41_KV_TOKENS"
   (( DS41_MIN_FREE_MIB >= HARD_MEM_FLOOR_MIB )) \
     || die "DS41_MIN_FREE_MIB ($DS41_MIN_FREE_MIB) must be >= hard floor ${HARD_MEM_FLOOR_MIB} MiB"
+  (( DS41_WATCHDOG_FLOOR_MIB >= 2048 && DS41_WATCHDOG_FLOOR_MIB <= DS41_MIN_FREE_MIB )) \
+    || die "DS41_WATCHDOG_FLOOR_MIB ($DS41_WATCHDOG_FLOOR_MIB) must be in 2048..${DS41_MIN_FREE_MIB} MiB"
   [[ "$DS41_PREBOOT_COMPACT" =~ ^[01]$ ]] \
     || die "DS41_PREBOOT_COMPACT must be 0 or 1 (got '$DS41_PREBOOT_COMPACT')"
   [[ "$DS41_VERIFY_ENGRAM" =~ ^[01]$ ]] \
@@ -390,6 +402,19 @@ validate_config() {
     [[ "$DS41_GLP_ALPHA" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="$DS41_GLP_ALPHA" 'BEGIN { exit !(a >= 0.0 && a <= 8.0) }' \
       || die "DS41_GLP_ALPHA must be a non-negative decimal in [0.0, 8.0] (got '$DS41_GLP_ALPHA')"
   fi
+  if [[ -n "$DS41_ENGRAM_CACHE_MIB_BY_RANK" ]]; then
+    [[ "$DS41_ENGRAM_CACHE_MIB_BY_RANK" != *"$nl"* ]] \
+      || die "DS41_ENGRAM_CACHE_MIB_BY_RANK must be single-line"
+    [[ "$DS41_ENGRAM_CACHE_MIB_BY_RANK" != ,* && "$DS41_ENGRAM_CACHE_MIB_BY_RANK" != *, ]] \
+      || die "DS41_ENGRAM_CACHE_MIB_BY_RANK must list exactly $WORLD_SIZE comma-separated values (got '$DS41_ENGRAM_CACHE_MIB_BY_RANK')"
+    [[ ${#ENGRAM_CACHE_BY_RANK[@]} -eq $WORLD_SIZE ]] \
+      || die "DS41_ENGRAM_CACHE_MIB_BY_RANK must list exactly $WORLD_SIZE comma-separated values (got ${#ENGRAM_CACHE_BY_RANK[@]})"
+    for i in $RANKS; do
+      p="${ENGRAM_CACHE_BY_RANK[$i]}"
+      [[ "$p" == auto ]] || { valid_uint "$p" && (( p <= 24576 )); } \
+        || die "DS41_ENGRAM_CACHE_MIB_BY_RANK entry $i must be auto or 0..24576 (got '$p')"
+    done
+  fi
   for p in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
     [[ "$p" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$p" != *"$nl"* ]] || die "DS41_ENV entry is not VAR=value: '$p'"
     case "$p" in
@@ -404,7 +429,7 @@ validate_config() {
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha / --glp-dual-model / --glp-model-name" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
-      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*|DS41_VERIFY_ENGRAM=*)
+      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_WATCHDOG_FLOOR_MIB=*|DS41_CUDA_LIB_DIR=*|DS41_VERIFY_ENGRAM=*|DS41_ENGRAM_CACHE_MIB_BY_RANK=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
       DS41_ENGRAM_SAFETY_FLOOR_MIB=*)
         valid_uint "${p#*=}" && (( ${p#*=} >= HARD_MEM_FLOOR_MIB )) \
@@ -412,7 +437,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_SPEC_MEM_TAIL_ONLY=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_RING4_BF16_AG_MIN_BYTES=*)
         valid_uint "${p#*=}" && (( ${p#*=} <= 16777216 )) \
@@ -437,6 +462,27 @@ validate_config() {
 }
 
 validate_config
+
+RANK_ENV_WORDS=()
+rank_env_words() {
+  local idx="$1" entry replaced=0
+  RANK_ENV_WORDS=()
+  if [[ -z "$DS41_ENGRAM_CACHE_MIB_BY_RANK" ]]; then
+    RANK_ENV_WORDS=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
+    return 0
+  fi
+  for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
+    if [[ "$entry" == DS41_ENGRAM_CACHE_MIB=* ]]; then
+      RANK_ENV_WORDS+=("DS41_ENGRAM_CACHE_MIB=${ENGRAM_CACHE_BY_RANK[$idx]}")
+      replaced=1
+    else
+      RANK_ENV_WORDS+=("$entry")
+    fi
+  done
+  if [[ "$replaced" == 0 ]]; then
+    RANK_ENV_WORDS+=("DS41_ENGRAM_CACHE_MIB=${ENGRAM_CACHE_BY_RANK[$idx]}")
+  fi
+}
 
 make_launch_gen_id() {
   local ts rand
@@ -586,8 +632,9 @@ if [[ "$DRY_RUN" == 1 ]]; then
         glp_rank_preview+=" --glp-model-name ${DS41_GLP_MODEL_NAME}"
       fi
     fi
+    rank_env_words "$idx"
     echo "  $(rank_label "$idx"):"
-    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE} DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
+    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE} DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${RANK_ENV_WORDS[*]+"${RANK_ENV_WORDS[*]}"} \\"
     echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_rank_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
@@ -824,7 +871,7 @@ while alive; do
 done
 '
 
-LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21
+LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; WD_FLOOR_MIB="${21}"; NENV="${22}"; shift 22
 '"$PRELUDE"'
 '"WD_BODY=$(printf '%q' "$WD_BODY")"'
 ENV_WORDS=(); i=0; while [ "$i" -lt "$NENV" ]; do ENV_WORDS+=("$1"); shift; i=$((i + 1)); done
@@ -893,7 +940,8 @@ if [ "$RANK" = "0" ]; then
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+: >"$LOG"
+setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -907,7 +955,7 @@ if [ "$ok" != 1 ]; then
   fail "rank $RANK did not start (pid $PID): $(tail -n 5 "$LOG" | tr "\n" "|")"
 fi
 write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { same_proc "$PID" "$START" "$BIN" && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
-setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
+setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$WD_FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
 WPID=$!
 WSTART="$(proc_start "$WPID" || true)"
 end=$((SECONDS + 5)); ok=0
@@ -952,6 +1000,9 @@ launch_rank() {
   local args=()
   if [[ "$idx" == 0 ]]; then
     args+=(--bind "${HTTP_BIND_HOST}:${DS41_PORT}")
+    if [[ "$HTTP_BIND_HOST" != "127.0.0.1" && "$HTTP_BIND_HOST" != "localhost" ]]; then
+      args+=(--allow-remote-bind)
+    fi
     if [[ "$DS41_GLP_DUAL_MODEL" == 1 ]]; then
       args+=(--glp-dual-model)
       if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
@@ -966,12 +1017,13 @@ launch_rank() {
   if [[ "$DS41_CUDA_LIB_DIR_EXPLICIT" == 1 ]]; then
     cuda_lib_arg="$DS41_CUDA_LIB_DIR"
   fi
+  rank_env_words "$idx"
   remote "${HOSTS[$idx]}" "$LAUNCH_SCRIPT" "$DS41_RUN_DIR" "$idx" "$LAUNCH_GEN_ID" "$DS41_SERVE_BIN" "$DS41_LIB" \
     "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$cuda_lib_arg" \
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
-    "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \
-    "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
+    "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" "$DS41_WATCHDOG_FLOOR_MIB" \
+    "${#RANK_ENV_WORDS[@]}" ${RANK_ENV_WORDS[@]+"${RANK_ENV_WORDS[@]}"} "${args[@]}"
 }
 
 alive_rank() { remote "${HOSTS[$1]}" "$ALIVE_SCRIPT" "$DS41_RUN_DIR" "$1" "$LAUNCH_GEN_ID"; }

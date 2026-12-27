@@ -3,14 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #if defined(DS41_CUDA_MALLOC_SLAB)
 #include <cuda_runtime_api.h>
 #endif
@@ -245,9 +248,102 @@ inline bool verify_scale_hybrid_sha256(
     return std::memcmp(digest, expected_sha256, 32) == 0;
 }
 
+inline constexpr uint32_t kTensorFlagOverlaySlab = 1u << 31;
+
+struct OverlaySlabRecord {
+    uint8_t* ptr = nullptr;
+    bool is_device = false;
+    size_t bytes = 0;
+};
+
+std::mutex& overlay_slab_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const PackVmmLoader*, OverlaySlabRecord>& overlay_slab_map() {
+    static std::unordered_map<const PackVmmLoader*, OverlaySlabRecord> m;
+    return m;
+}
+
+void free_overlay_slab(const PackVmmLoader* owner) {
+    OverlaySlabRecord rec{};
+    {
+        std::lock_guard<std::mutex> lk(overlay_slab_mutex());
+        auto& m = overlay_slab_map();
+        auto it = m.find(owner);
+        if (it == m.end()) return;
+        rec = it->second;
+        m.erase(it);
+    }
+    if (rec.ptr) {
+#if defined(DS41_CUDA_MALLOC_SLAB)
+        if (rec.is_device) {
+            (void)cudaFree(rec.ptr);
+        } else {
+            std::free(rec.ptr);
+        }
+#else
+        std::free(rec.ptr);
+#endif
+    }
+}
+
+void set_overlay_slab(const PackVmmLoader* owner, uint8_t* ptr, bool is_device, size_t bytes) {
+    free_overlay_slab(owner);
+    if (!ptr) return;
+    std::lock_guard<std::mutex> lk(overlay_slab_mutex());
+    overlay_slab_map()[owner] = OverlaySlabRecord{ptr, is_device, bytes};
+}
+
+uint8_t* get_overlay_slab(const PackVmmLoader* owner) {
+    std::lock_guard<std::mutex> lk(overlay_slab_mutex());
+    const auto& m = overlay_slab_map();
+    auto it = m.find(owner);
+    return (it != m.end()) ? it->second.ptr : nullptr;
+}
+
+std::string resolve_mtp_overlay_path(const char* raw_env, uint32_t rank) {
+    std::string pat(raw_env);
+    const std::string tok = "{rank}";
+    size_t pos = pat.find(tok);
+    if (pos != std::string::npos) {
+        pat.replace(pos, tok.size(), std::to_string(rank));
+        return pat;
+    }
+    struct stat st{};
+    if (::stat(pat.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (!pat.empty() && pat.back() != '/') pat.push_back('/');
+        return pat + "u11_mtp_rank" + std::to_string(rank) + ".ds41";
+    }
+    if (::stat(pat.c_str(), &st) != 0) {
+        return pat + std::to_string(rank) + ".ds41";
+    }
+    return pat;
+}
+
+bool copy_slab_bytes(uint8_t* dst, bool dst_dev, const uint8_t* src, bool src_dev, size_t nbytes) {
+    if (nbytes == 0u) return true;
+#if defined(DS41_CUDA_MALLOC_SLAB)
+    if (dst_dev || src_dev) {
+        cudaMemcpyKind kind = cudaMemcpyHostToHost;
+        if (dst_dev && src_dev) kind = cudaMemcpyDeviceToDevice;
+        else if (dst_dev && !src_dev) kind = cudaMemcpyHostToDevice;
+        else kind = cudaMemcpyDeviceToHost;
+        return cudaMemcpy(dst, src, nbytes, kind) == cudaSuccess;
+    }
+#else
+    (void)dst_dev;
+    (void)src_dev;
+#endif
+    std::memcpy(dst, src, nbytes);
+    return true;
+}
+
 } // namespace
 
 PackVmmLoader::~PackVmmLoader() {
+    free_overlay_slab(this);
     if (slab_) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
         if (slab_is_device_) {
@@ -639,6 +735,7 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
         }
 
         // Commit validated state atomically!
+        free_overlay_slab(this);
         if (slab_) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
             if (slab_is_device_) (void)cudaFree(slab_); else std::free(slab_);
@@ -652,6 +749,143 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
         slab_ = committed_slab;
         slab_is_device_ = committed_is_device;
         payload_bytes_ = tmp_payload;
+
+        // Optional 0-ULP speculative drafter overlay (`DS41_MTP_OVERLAY=/path/mtp_overlay_rank{rank}.ds41`):
+        // strictly replaces ONLY `mtp.*` tensors (hard-rejected if any non-`mtp.` tensor is present,
+        // guaranteeing target layers 0..39, embed, head, vision, and Engram remain 100% untouched).
+        static thread_local bool tl_in_mtp_overlay = false;
+        const char* ov_env = std::getenv("DS41_MTP_OVERLAY");
+        if (!tl_in_mtp_overlay && ov_env && ov_env[0] != '\0' &&
+            name_map_.find("layers.0.attn_norm.weight") != name_map_.end()) {
+            struct ScopedOvGuard {
+                bool& flag;
+                explicit ScopedOvGuard(bool& f) : flag(f) { flag = true; }
+                ~ScopedOvGuard() { flag = false; }
+            } ov_guard(tl_in_mtp_overlay);
+
+            const std::string ov_path = resolve_mtp_overlay_path(ov_env, hdr_.rank);
+            PackVmmLoader ov;
+            if (!ov.load_file(ov_path, /*use_o_direct=*/false)) {
+                std::fprintf(stderr, "[ds41_pack] ERROR: rank=%u DS41_MTP_OVERLAY failed to load %s\n",
+                             hdr_.rank, ov_path.c_str());
+                return false;
+            }
+            if (ov.hdr_.world_size != hdr_.world_size || ov.hdr_.rank != hdr_.rank || ov.entries_.empty()) {
+                std::fprintf(stderr, "[ds41_pack] ERROR: rank=%u DS41_MTP_OVERLAY rank/world mismatch (%u/%u vs %u/%u)\n",
+                             hdr_.rank, ov.hdr_.rank, ov.hdr_.world_size, hdr_.rank, hdr_.world_size);
+                return false;
+            }
+
+            // Pass 1: Strict schema, dtype, shape, and mtp.* prefix verification + overflow sizing
+            size_t overflow_bytes = 0;
+            std::vector<std::pair<size_t, size_t>> matched;
+            matched.reserve(ov.entries_.size());
+            for (size_t oi = 0; oi < ov.entries_.size(); ++oi) {
+                const auto& oe = ov.entries_[oi];
+                const std::string oname(oe.name, strnlen(oe.name, sizeof(oe.name)));
+                if (oname.rfind("mtp.", 0) != 0) {
+                    std::fprintf(stderr, "[ds41_pack] ERROR: DS41_MTP_OVERLAY rejected non-mtp tensor '%s'\n",
+                                 oname.c_str());
+                    return false;
+                }
+                auto it = name_map_.find(oname);
+                if (it == name_map_.end()) {
+                    std::fprintf(stderr, "[ds41_pack] ERROR: DS41_MTP_OVERLAY tensor '%s' not found in base pack\n",
+                                 oname.c_str());
+                    return false;
+                }
+                const auto& be = entries_[it->second];
+                const bool scale_compat =
+                    (oe.dtype == DTYPE_SCALE_HYB || oe.dtype == DTYPE_F8_E8M0) &&
+                    (be.dtype == DTYPE_SCALE_HYB || be.dtype == DTYPE_F8_E8M0);
+                if (oe.section != be.section || oe.ndim != be.ndim ||
+                    oe.logical_nbytes != be.logical_nbytes ||
+                    (oe.dtype != be.dtype && !scale_compat)) {
+                    std::fprintf(stderr, "[ds41_pack] ERROR: DS41_MTP_OVERLAY metadata mismatch for '%s'\n",
+                                 oname.c_str());
+                    return false;
+                }
+                for (uint32_t d = 0; d < be.ndim; ++d) {
+                    if (oe.shape[d] != be.shape[d]) {
+                        std::fprintf(stderr, "[ds41_pack] ERROR: DS41_MTP_OVERLAY shape mismatch for '%s'\n",
+                                     oname.c_str());
+                        return false;
+                    }
+                }
+                if (oe.data_nbytes > be.data_nbytes) {
+                    overflow_bytes = (overflow_bytes + 255u) & ~size_t(255u);
+                    overflow_bytes += static_cast<size_t>(oe.data_nbytes);
+                }
+                matched.emplace_back(oi, it->second);
+            }
+            if (overflow_bytes > 0u) {
+                overflow_bytes = (overflow_bytes + 255u) & ~size_t(255u);
+            }
+
+            // Pass 2: Allocate tiny overflow slab ONLY if any DTYPE_SCALE_HYB tensor grew > base slot
+            uint8_t* ov_slab = nullptr;
+            if (overflow_bytes > 0u) {
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                if (slab_is_device_) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, overflow_bytes) != cudaSuccess || !p) return false;
+                    ov_slab = static_cast<uint8_t*>(p);
+                } else
+#endif
+                {
+                    void* p = nullptr;
+                    if (posix_memalign(&p, kPackAlign, overflow_bytes) != 0 || !p) return false;
+                    ov_slab = static_cast<uint8_t*>(p);
+                }
+                set_overlay_slab(this, ov_slab, slab_is_device_, overflow_bytes);
+            }
+
+            // Pass 3: Apply overlay bytes in-place (0 extra VRAM) or into tiny overflow slab
+            size_t n_in_place = 0;
+            size_t n_overflow = 0;
+            size_t ov_cur = 0;
+            for (const auto& [oi, bi] : matched) {
+                const auto& oe = ov.entries_[oi];
+                auto& be = entries_[bi];
+                const uint8_t* src_ptr = ov.tensor_data(&oe);
+                if (oe.data_nbytes > 0u && !src_ptr) return false;
+                if (oe.data_nbytes <= be.data_nbytes) {
+                    uint8_t* dst_ptr = slab_ + (be.data_offset - hdr_.data_offset);
+                    if (!copy_slab_bytes(dst_ptr, slab_is_device_, src_ptr, ov.slab_is_device_,
+                                         static_cast<size_t>(oe.data_nbytes))) {
+                        return false;
+                    }
+                    be.dtype = oe.dtype;
+                    be.data_nbytes = oe.data_nbytes;
+                    be.flags &= ~kTensorFlagOverlaySlab;
+                    std::memcpy(be.sha256, oe.sha256, 32);
+                    ++n_in_place;
+                } else {
+                    ov_cur = (ov_cur + 255u) & ~size_t(255u);
+                    if (!copy_slab_bytes(ov_slab + ov_cur, slab_is_device_, src_ptr, ov.slab_is_device_,
+                                         static_cast<size_t>(oe.data_nbytes))) {
+                        return false;
+                    }
+                    be.dtype = oe.dtype;
+                    be.data_nbytes = oe.data_nbytes;
+                    be.data_offset = static_cast<uint64_t>(ov_cur);
+                    be.flags |= kTensorFlagOverlaySlab;
+                    std::memcpy(be.sha256, oe.sha256, 32);
+                    ov_cur += static_cast<size_t>(oe.data_nbytes);
+                    ++n_overflow;
+                }
+            }
+#if defined(DS41_CUDA_MALLOC_SLAB)
+            if (slab_is_device_) {
+                (void)cudaDeviceSynchronize();
+            }
+#endif
+            std::fprintf(stderr,
+                "[ds41_pack] rank=%u DS41_MTP_OVERLAY applied %zu mtp.* tensors from %s "
+                "(in_place=%zu, overflow=%zu, overflow_mib=%.2f, target_untouched=1)\n",
+                hdr_.rank, matched.size(), ov_path.c_str(), n_in_place, n_overflow,
+                static_cast<double>(overflow_bytes) / (1024.0 * 1024.0));
+        }
 
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -669,7 +903,12 @@ const TensorEntry* PackVmmLoader::find(const std::string& name) const {
 }
 
 const uint8_t* PackVmmLoader::tensor_data(const TensorEntry* e) const {
-    if (!e || !slab_ || e->data_offset < hdr_.data_offset) return nullptr;
+    if (!e) return nullptr;
+    if ((e->flags & kTensorFlagOverlaySlab) != 0u) {
+        uint8_t* ov_slab = get_overlay_slab(this);
+        return ov_slab ? (ov_slab + e->data_offset) : nullptr;
+    }
+    if (!slab_ || e->data_offset < hdr_.data_offset) return nullptr;
     return slab_ + (e->data_offset - hdr_.data_offset);
 }
 

@@ -490,9 +490,33 @@ bool Ds41Tp4Runtime::init(
     dspark_max_tap_rows_ = std::min(max_M, 2048);
     dspark_last_batch_m_ = 0;
 
+    // Probe GB10 Display Scanout Carve-Out (+1,968 MiB
+    // physical LPDDR5X outside Linux MemTotal) so large static GPU scratch/activation buffers
+    // suballocate from DISPLAY_FRM first, failing closed cleanly to 0 B / cudaMalloc if unavailable.
+    {
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+        (void)init_display_carveout(cur_dev);
+    }
+
     auto alloc_z = [&](auto** ptr, size_t bytes, const char* tag) -> bool {
         if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(ptr), bytes), tag, err_out)) return false;
         return check_cuda(cudaMemset(*ptr, 0, bytes), tag, err_out);
+    };
+    auto alloc_carveout_z = [&](auto** ptr, size_t bytes, const char* tag) -> bool {
+        if (display_carveout_.active() && bytes > 0u) {
+            ds41::gb10_carveout::DisplayCarveoutSlice slice{};
+            if (display_carveout_.suballocate(
+                    static_cast<uint64_t>(bytes),
+                    ds41::gb10_carveout::CarveoutCachePolicy::GpuCacheableYes,
+                    slice,
+                    ds41::gb10_carveout::kCarveoutDefaultSubAlign)) {
+                *ptr = static_cast<std::remove_reference_t<decltype(*ptr)>>(slice.ptr);
+                display_carveout_ptrs_.push_back(slice.ptr);
+                return check_cuda(cudaMemset(*ptr, 0, bytes), tag, err_out);
+            }
+        }
+        return alloc_z(ptr, bytes, tag);
     };
 
     // Precompute exact RoPE frequencies [2][32]
@@ -535,8 +559,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_c4_ccnt_sp_, static_cast<size_t>(c4_cand_sp_cap_) * sizeof(int32_t), "d_c4_ccnt_sp") ||
         !alloc_z(&d_batch_win_prev_, static_cast<size_t>(max_M) * kSwaWindow * sizeof(int32_t), "d_batch_win_prev") ||
         !alloc_z(&d_slot_base_pos_, static_cast<size_t>(cfg_.max_slots) * sizeof(int32_t), "d_slot_base_pos") ||
-        !alloc_z(&d_h4_a_, static_cast<size_t>(max_m_pad4) * kHcMult * H * sizeof(__nv_bfloat16), "d_h4_a") ||
-        !alloc_z(&d_h4_b_, static_cast<size_t>(max_m_pad4 + 8) * kHcMult * H * sizeof(__nv_bfloat16), "d_h4_b") ||
+        !alloc_carveout_z(&d_h4_a_, static_cast<size_t>(max_m_pad4) * kHcMult * H * sizeof(__nv_bfloat16), "d_h4_a") ||
+        !alloc_carveout_z(&d_h4_b_, static_cast<size_t>(max_m_pad4 + 8) * kHcMult * H * sizeof(__nv_bfloat16), "d_h4_b") ||
         !alloc_z(&d_pre_mix_a_, static_cast<size_t>(max_m_pad4) * kHcMult * sizeof(float), "d_pre_mix_a") ||
         !alloc_z(&d_pre_mix_b_, static_cast<size_t>(max_M) * kHcMult * sizeof(float), "d_pre_mix_b") ||
         !alloc_z(&d_hc_mixes_, static_cast<size_t>(max_M) * 24 * sizeof(float), "d_hc_mixes") ||
@@ -556,18 +580,18 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_idx_split_val_, static_cast<size_t>(48) * 48 * kIndexTopK * sizeof(float), "d_idx_split_val") ||
         !alloc_z(&d_idx_split_idx_, 2u * ds41::longctx::cand::plane_words * sizeof(int32_t), "d_idx_split_idx") ||
         !alloc_z(&d_idx_split_cnt_, static_cast<size_t>(48) * 48 * sizeof(int32_t), "d_idx_split_cnt") ||
-        !alloc_z(&d_x_norm_, static_cast<size_t>(max_m_pad4) * H * sizeof(__nv_bfloat16), "d_x_norm") ||
-        !alloc_z(&d_sub_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_sub_out") ||
-        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
-        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
-        !alloc_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
-        !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
+        !alloc_carveout_z(&d_x_norm_, static_cast<size_t>(max_m_pad4) * H * sizeof(__nv_bfloat16), "d_x_norm") ||
+        !alloc_carveout_z(&d_sub_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_sub_out") ||
+        !alloc_carveout_z(&d_sub_out_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
+        !alloc_carveout_z(&d_sub_out_band_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
+        !alloc_carveout_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
+        !alloc_carveout_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
-        !alloc_z(&d_comp_topk_, static_cast<size_t>(max_m_pad4) * kIndexTopK * sizeof(int32_t), "d_comp_topk") ||
+        !alloc_carveout_z(&d_comp_topk_, static_cast<size_t>(max_m_pad4) * kIndexTopK * sizeof(int32_t), "d_comp_topk") ||
         !alloc_z(&d_comp_topk_n_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_comp_topk_n") ||
-        !alloc_z(&d_cand_blocks_, static_cast<size_t>(max_m_pad4) * kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
+        !alloc_carveout_z(&d_cand_blocks_, static_cast<size_t>(max_m_pad4) * kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
         !alloc_z(&d_cand_count_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_cand_count") ||
-        !alloc_z(&d_router_raw_, static_cast<size_t>(max_M) * kNumRoutedExperts * sizeof(float), "d_router_raw") ||
+        !alloc_carveout_z(&d_router_raw_, static_cast<size_t>(max_M) * kNumRoutedExperts * sizeof(float), "d_router_raw") ||
         !alloc_z(&d_router_eids_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_router_eids") ||
         !alloc_z(&d_tetris_eids_, tap_bytes, "d_tetris_eids") ||
         !alloc_z(&d_router_rw_, static_cast<size_t>(max_pairs) * sizeof(float), "d_router_rw") ||
@@ -950,7 +974,7 @@ bool Ds41Tp4Runtime::init(
             // so Phase 4 MoE aliasing d_o_local_ cannot clobber retained top-k across layers.
             if (!alloc_z(&d_c4_local_topk_, static_cast<size_t>(c4_cand_sp_cap_) * kIndexTopK * sizeof(int32_t), "d_c4_local_topk") ||
                 !alloc_z(&d_c4_local_topk_n_, static_cast<size_t>(c4_cand_sp_cap_) * sizeof(int32_t), "d_c4_local_topk_n") ||
-                !alloc_z(&d_pf_scratch_arena_, arena.peak, "d_pf_scratch_arena")) {
+                !alloc_carveout_z(&d_pf_scratch_arena_, arena.peak, "d_pf_scratch_arena")) {
                 destroy();
                 return false;
             }
@@ -1078,11 +1102,15 @@ bool Ds41Tp4Runtime::init(
     // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
     // its own stream, joined by event before the AR epilogue. Nothing is created
     // when off or when DS41_MHC_BEHIND_AR=0.
-    mhc_side_mode_         = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
-    mhc_core_fork_task_    = nullptr;
-    mhc_side_decode_scope_ = false;
-    mhc_side_prefill_      = false;
-    mhc_shard_attn_        = false;
+    mhc_side_mode_            = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_       = nullptr;
+    mhc_ffn_fork_task_        = nullptr;
+    mhc_ffn_pre_w2_join_task_ = nullptr;
+    mhc_ffn_comm_ok_          = true;
+    mhc_side_decode_scope_    = false;
+    mhc_side_prefill_         = false;
+    mhc_shard_mode_           = ds41::mhc_sharded::MhcShardMode::kOff;
+    mhc_shard_attn_           = false;
     mhc_shard_req_         = MhcShardReq{};
     mhc_attn_tx_forked_    = false;
     mhc_recovery_fatal_    = false;
@@ -1117,10 +1145,17 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head, %d tokens, up to %d rows, %d warps per scan CTA)\n",
                      weights_->rank(), vocab_rows, max_rows, lmhead_g16_warps_);
     }
+    // Opt-in Draft-Only Cyclic-Sharded Lossless Vocab Pruning (DS41_DSPARK_VOCAB_PRUNE=1).
+    // Latch request before boot head builds so Packed7/Packed5 and dspark_head_g16_
+    // are skipped at boot (saving ~209 MiB/rank net while keeping head.weight + lazy INT8 fallback).
+    dspark_vocab_prune_requested_ = ds41::dspark_vocab_prune::Config::env_enabled();
+    dspark_vocab_prune_ready_     = false;
     // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
     dspark_head_g16_ = false;
-    if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
+    if (ds41::dspark_g16::env_enabled() &&
+        !dspark_vocab_prune_requested_ &&
+        weights_->has_dspark()) {
         const bool have_plane = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
                             !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
@@ -1193,16 +1228,24 @@ bool Ds41Tp4Runtime::init(
         const char* shard_env = std::getenv("DS41_MHC_SHARDED");
         if (!msh::mhc_sharded_value_recognised(shard_env)) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SHARDED='%s' not recognised "
-                         "(expected 0 or 1; unset = 1); sharded mHC off\n", weights_->rank(), shard_env);
+                         "(expected 0, 1, 2 or 3; unset = 2); sharded mHC off\n", weights_->rank(), shard_env);
         }
-        const bool req_shard_attn = msh::parse_mhc_sharded(shard_env);
-        // Three ranks shard it only as part of DS41_TP3_RANK2_BALANCE.
+        const auto req_shard_mode = msh::parse_mhc_sharded_mode(shard_env);
+        const bool req_shard_attn = msh::shard_attn_enabled(req_shard_mode);
+        const bool req_shard_ffn  = msh::shard_ffn_enabled(req_shard_mode);
+        // Three ranks shard attention only as part of DS41_TP3_RANK2_BALANCE (FFN requires 4 ranks).
         tp3_mhc_balance_ = mhc_behind_ar_ && req_shard_attn && tp_policy_.sharded_mhc &&
                            ds41::tp3_rank2::enabled(weights_->world_size());
         const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn &&
                                     (tp3_mhc_balance_ || !ds41::tp3_rank2::applies(weights_->world_size()));
+        const bool eff_shard_ffn  = mhc_behind_ar_ && req_shard_ffn &&
+                                    tp_policy_.sharded_mhc && !ds41::tp3_rank2::applies(weights_->world_size());
+        const auto eff_shard_mode = (eff_shard_attn && eff_shard_ffn) ? msh::MhcShardMode::kBoth
+                                  : eff_shard_attn                    ? msh::MhcShardMode::kAttnOnly
+                                  : eff_shard_ffn                     ? msh::MhcShardMode::kFfnOnly
+                                                                      : msh::MhcShardMode::kOff;
         const bool need_side_stream =
-            mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_attn);
+            mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_mode != msh::MhcShardMode::kOff);
 
         const char* off_reason = side_mode == mbar::MhcSideStreamMode::kOff ? "off"
                                : (!mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : nullptr);
@@ -1223,7 +1266,7 @@ bool Ds41Tp4Runtime::init(
                 if (ev_mhc_join_attn_) { cudaEventDestroy(ev_mhc_join_attn_); ev_mhc_join_attn_ = nullptr; }
                 if (ev_mhc_join_ffn_)  { cudaEventDestroy(ev_mhc_join_ffn_);  ev_mhc_join_ffn_ = nullptr; }
                 if (s_mhc_)            { cudaStreamDestroy(s_mhc_);           s_mhc_ = nullptr; }
-                if (eff_shard_attn) {
+                if (eff_shard_mode != msh::MhcShardMode::kOff) {
                     if (err_out) *err_out = std::string("DS41_MHC_SHARDED setup failed: ") + what;
                     destroy();
                     return false;
@@ -1241,17 +1284,22 @@ bool Ds41Tp4Runtime::init(
                                  mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high",
                                  graph_node_prio_ ? "graph+eager" : "eager decode only");
                 }
-                if (eff_shard_attn) {
+                if (eff_shard_mode != msh::MhcShardMode::kOff) {
                     if (!check_cuda(cudaEventCreateWithFlags(&ev_mhc_shard_tx_done_, cudaEventDisableTiming),
                                     "ev_mhc_shard_tx_done", err_out) ||
                         !alloc_z(&d_mhc_shard_seq_, sizeof(uint64_t), "d_mhc_shard_seq") ||
-                        !alloc_z(&d_mhc_shard_grp_ctr_, msh::kGroupCtrAllocBytes, "d_mhc_shard_grp_ctr")) {
+                        !alloc_z(&d_mhc_shard_grp_ctr_, msh::kGroupCtrAllocBytes, "d_mhc_shard_grp_ctr") ||
+                        (eff_shard_ffn && !alloc_z(&d_mhc_ffn_rx_, msh::kFfnRxAllocBytes, "d_mhc_ffn_rx"))) {
                         destroy();
                         return false;
                     }
-                    mhc_shard_attn_ = true;
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, %zu B/row/rank)\n",
-                                 weights_->rank(),
+                    mhc_shard_mode_ = eff_shard_mode;
+                    mhc_shard_attn_ = eff_shard_attn;
+                    const char* mode_desc = (eff_shard_mode == msh::MhcShardMode::kBoth) ? "attn+FFN"
+                                          : (eff_shard_mode == msh::MhcShardMode::kAttnOnly) ? "attention only"
+                                                                                             : "FFN only";
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=%d (%s; splits %d..%d, %zu B/row/rank)\n",
+                                 weights_->rank(), static_cast<int>(eff_shard_mode), mode_desc,
                                  tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
                                  tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
                                                   : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1,
@@ -1262,9 +1310,9 @@ bool Ds41Tp4Runtime::init(
         }
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
-        if (!eff_shard_attn) {
+        if (eff_shard_mode == msh::MhcShardMode::kOff) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
-                         !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : "off: three ranks");
+                         req_shard_mode == msh::MhcShardMode::kOff ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : "off: world_size");
         }
     }
     // Snapshot DSpark dispatch-critical controls once at init so StartupAgreement,
@@ -1295,6 +1343,7 @@ bool Ds41Tp4Runtime::init(
         dspark_cfg_.binv_exact_val    = env_batch_invariant_exact();
         dspark_cfg_.binv_exact        = (dspark_cfg_.binv_exact_val != 0);
         dspark_cfg_.k7_protect_mask   = ds41::predraft_p27d::env_dspark_k7_protect_mask();
+        dspark_cfg_.tc_attn           = ds41::predraft_p27d::env_dspark_tc_attn();
     }
     // Snapshot DS41_PREFILL_PAIRED_32K_W1W3 once at init so SMEM setup, StartupAgreement,
     // cluster-agreed scratch admission, and runtime dispatch always agree.
@@ -1940,6 +1989,17 @@ bool Ds41Tp4Runtime::init(
     ds41::longctx::init_longctx_mxf4_attributes();
     (void)ds41::csa2_prune::init_csa2_prefill_prune_attributes();
     (void)ds41::prefill_cqsp64::init_cqsp64_kernel_attributes();
+    if (dspark_cfg_.tc_attn) {
+        if (!check_cuda(
+                cudaFuncSetAttribute(
+                    rt_dspark_bidir_attn_tc_kernel,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(kDsparkTcAttnSmemBytes)),
+                "cudaFuncSetAttribute rt_dspark_bidir_attn_tc_kernel", err_out)) {
+            destroy();
+            return false;
+        }
+    }
 
     initialized_ = true;
     // Pass 15M: Encoder-only (L0..L19) CQSP-64 full-64-head attention setup
@@ -1948,8 +2008,9 @@ bool Ds41Tp4Runtime::init(
         std::string cq_err;
         (void)init_enc_cqsp64_weights(&cq_err);
     }
-    // Pass 8A/9C/15S: Ensure INT8 + INT4 + SVD proposal heads/scratch are ready upfront when DSpark is bound.
-    if (weights_->has_dspark() && env_dspark_int8_head()) {
+    // Pass 8A/9C/15S: Ensure MXFP4 / INT8 / INT4 / SVD proposal heads/scratch are ready upfront when DSpark is bound.
+    if (weights_->has_dspark() && env_dspark_int8_head() &&
+        !dspark_vocab_prune_requested_) {
         std::string cert_err;
         if (ensure_cert_int8_head(&cert_err)) {
             const auto* head = active_dspark_int8_head();
@@ -2109,7 +2170,7 @@ bool Ds41Tp4Runtime::init(
     // Pass 15P: HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS=1`, <= 18 MB, fail-closed!)
     hfd_cfg_ = ds41::hfd::default_config_from_env(cfg_.max_slots);
     hfd_upd_pending_ = false;
-    if (hfd_cfg_.enabled && weights_->has_dspark() && weights_->head_weight().valid()) {
+    if (hfd_cfg_.enabled && !dspark_vocab_prune_requested_ && weights_->has_dspark() && weights_->head_weight().valid()) {
         const size_t kHfdBudgetBytes = 18u * 1024u * 1024u;
         int32_t hfd_rank = ds41::hfd::kRankHigh;
         int32_t hfd_slots = cfg_.max_slots;
@@ -2953,6 +3014,43 @@ bool Ds41Tp4Runtime::sync_decode_output_stream(const char* tag, std::string* err
     return check_cuda(cudaStreamSynchronize(stream_), tag, err_out);
 }
 
+bool Ds41Tp4Runtime::init_display_carveout(int cuda_device) noexcept {
+    if (display_carveout_probed_) {
+        return display_carveout_.active();
+    }
+    display_carveout_probed_ = true;
+    if (!weights_) {
+        return false;
+    }
+    if (!ds41::gb10_carveout::env_carveout_enabled()) {
+        std::fprintf(stderr,
+                     "[ds41_tp4] rank=%d GB10 display carve-out disabled via DS41_GB10_DISPLAY_CARVEOUT=0\n",
+                     weights_->rank());
+        return false;
+    }
+    const uint64_t req_mib   = ds41::gb10_carveout::env_carveout_mib();
+    const uint64_t req_bytes = req_mib * ds41::gb10_carveout::kMiB;
+    if (req_bytes == 0ULL) {
+        return false;
+    }
+    const bool ok = display_carveout_.init(
+        req_bytes, /*uncacheable_bytes=*/0ULL, cuda_device, /*allow_partial=*/true);
+    if (ok && display_carveout_.total_bytes() > 0ULL) {
+        std::fprintf(stderr,
+                     "[ds41_tp4] rank=%d GB10 display carve-out active: %llu MiB acquired outside Linux MemTotal "
+                     "(requested=%llu MiB, policy=GpuCacheableYes)\n",
+                     weights_->rank(),
+                     static_cast<unsigned long long>(display_carveout_.total_bytes() / ds41::gb10_carveout::kMiB),
+                     static_cast<unsigned long long>(req_mib));
+        return true;
+    }
+    std::fprintf(stderr,
+                 "[ds41_tp4] rank=%d GB10 display carve-out unavailable (reason=%s); "
+                 "falling back cleanly to standard cudaMalloc\n",
+                 weights_->rank(), display_carveout_.status_reason().c_str());
+    return false;
+}
+
 void Ds41Tp4Runtime::destroy() {
     if (initialized_ && ds41::multislot_sync::env_multislot_sync_stats()) {
         const auto ms = multislot_sync_stats();
@@ -3062,9 +3160,17 @@ void Ds41Tp4Runtime::destroy() {
     pending_force_prefill_class_ = false;
     force_prefill_class_active_ = false;
     if (!preserve_gpu_bufs) unload_eagle3();
-    auto freep = [&preserve_gpu_bufs](auto*& p) {
+    auto is_carveout_ptr = [&](const void* p) noexcept -> bool {
+        for (const void* cp : display_carveout_ptrs_) {
+            if (cp == p) return true;
+        }
+        return false;
+    };
+    auto freep = [&preserve_gpu_bufs, &is_carveout_ptr](auto*& p) {
         if (p) {
-            if (!preserve_gpu_bufs) cudaFree(p);
+            if (!preserve_gpu_bufs && !is_carveout_ptr(static_cast<const void*>(p))) {
+                cudaFree(p);
+            }
             p = nullptr;
         }
     };
@@ -3406,6 +3512,8 @@ void Ds41Tp4Runtime::destroy() {
         d_dspark_int4_rscale_ = nullptr;
         dspark_int4_v_local_  = 0;
         dspark_int4_hidden_   = 0;
+        release_dspark_vocab_prune(preserve_gpu_bufs);
+        dspark_vocab_prune_requested_ = false;
         freep(d_dspark_mk_i8_w_);
         freep(d_dspark_mk_i8_sc_);
         dspark_mk_i8_src_      = nullptr;
@@ -3498,6 +3606,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_mhc_shard_tx_done_);
     freep(d_mhc_shard_seq_);
     freep(d_mhc_shard_grp_ctr_);
+    freep(d_mhc_ffn_rx_);
     for (int l = 0; l < kNumLayers; ++l) {
         destroy_ev(ev_csr_ready_[static_cast<size_t>(l)]);
         destroy_ev(ev_w1w3_pdl_[static_cast<size_t>(l)]);
@@ -3541,9 +3650,13 @@ void Ds41Tp4Runtime::destroy() {
         }
         s_mhc_ = nullptr;
     }
-    mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
-    mhc_shard_attn_      = false;
-    mhc_core_fork_task_  = nullptr;
+    mhc_side_mode_            = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_shard_mode_           = ds41::mhc_sharded::MhcShardMode::kOff;
+    mhc_shard_attn_           = false;
+    mhc_core_fork_task_       = nullptr;
+    mhc_ffn_fork_task_        = nullptr;
+    mhc_ffn_pre_w2_join_task_ = nullptr;
+    mhc_ffn_comm_ok_          = true;
     mhc_shard_req_       = MhcShardReq{};
     mhc_attn_tx_forked_  = false;
     mhc_recovery_fatal_  = false;
@@ -3567,6 +3680,13 @@ void Ds41Tp4Runtime::destroy() {
     paired_32k_w2_decoupled_tx_allowed_ = true;
     if (s_aux_)  { if (!preserve_gpu_bufs) cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { if (!preserve_gpu_bufs) cudaStreamDestroy(stream_); stream_ = nullptr; }
+    if (!preserve_gpu_bufs) {
+        display_carveout_.release();
+    } else {
+        display_carveout_.detach_for_quarantine();
+    }
+    display_carveout_ptrs_.clear();
+    display_carveout_probed_ = false;
     initialized_ = false;
 }
 

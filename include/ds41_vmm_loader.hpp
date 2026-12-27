@@ -34,6 +34,7 @@ public:
     size_t payload_bytes() const { return payload_bytes_; }
     double last_load_gb_s() const { return last_gb_s_; }
     size_t num_tensors() const { return entries_.size(); }
+    const std::vector<TensorEntry>& entries() const { return entries_; }
 
 private:
     PackHeader hdr_{};

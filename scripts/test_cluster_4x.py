@@ -205,7 +205,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.18.0 TP4", out)
+            self.assertIn(f"{VERSION} TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -466,7 +466,23 @@ class LauncherTests(unittest.TestCase):
 
     def test_limits(self):
         self.invoke(DS41_PEERS="0.0.0.0:1,192.0.2.2:1,192.0.2.3:1,192.0.2.4:1", reject="DS41_PEERS")
+        for port, reject in ((65432, None), (65433, "ports up to 103 above it")): # other ranks may use any port
+            self.invoke(DS41_PEERS=f"192.0.2.1:{port},192.0.2.2:65535,192.0.2.3:1,192.0.2.4:1", reject=reject)
         self.invoke(DS41_ENGRAM_SAFETY_FLOOR_MIB="3071", reject="SAFETY_FLOOR_MIB")
+        # Per-rank Engram cache CSV overrides DS41_ENGRAM_CACHE_MIB per rank cleanly (TP4 & TP3).
+        out = self.invoke(DS41_ENGRAM_CACHE_MIB_BY_RANK="4096,8192,auto,0")
+        for r, val in enumerate(("4096", "8192", "auto", "0")):
+            self.assertRegex(out, rf"DS41_RANK={r}\b.*DS41_ENGRAM_CACHE_MIB={val}\b")
+        self.assertEqual(out.count("DS41_ENGRAM_CACHE_MIB="), 4)
+        out_cfg = self.invoke(config='DS41_ENGRAM_CACHE_MIB_BY_RANK="1024,2048,4096,8192"\nDS41_ENV=(DS41_ENGRAM_CACHE_MIB=6144)\n')
+        for r, val in enumerate(("1024", "2048", "4096", "8192")):
+            self.assertRegex(out_cfg, rf"DS41_RANK={r}\b.*DS41_ENGRAM_CACHE_MIB={val}\b")
+        self.assertNotIn("DS41_ENGRAM_CACHE_MIB=6144", out_cfg)
+        self.invoke(DS41_ENGRAM_CACHE_MIB_BY_RANK="4096,8192,8192", reject="exactly 4 comma-separated")
+        self.invoke(DS41_ENGRAM_CACHE_MIB_BY_RANK="4096,8192,8192,8192,", reject="exactly 4 comma-separated")
+        self.invoke(DS41_ENGRAM_CACHE_MIB_BY_RANK="4096,24577,8192,8192", reject="entry 1 must be auto or 0..24576")
+        self.invoke(DS41_ENGRAM_CACHE_MIB_BY_RANK="4096,bad,8192,8192", reject="entry 1 must be auto or 0..24576")
+        self.invoke(config="DS41_ENV=(DS41_ENGRAM_CACHE_MIB_BY_RANK=1,2,3,4)", reject="cannot override launcher setting DS41_ENGRAM_CACHE_MIB_BY_RANK")
         self.invoke(DS41_KV_TOKENS="1024", DS41_MAX_MODEL_LEN="1024")
         for key, upper in (("DS41_KV_TOKENS", 33554432), ("DS41_MAX_MODEL_LEN", 1048576)):
             for value in ("", "1023", "-1", "1M", "01024", str(upper + 1), "4294967296"):
@@ -552,7 +568,7 @@ class LauncherTests(unittest.TestCase):
         #    PREFLIGHT_SCRIPT while preserving spaces as a single argument!
         start_src = START.read_text()
         self.assertIn(
-            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21',
+            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; WD_FLOOR_MIB="${21}"; NENV="${22}"; shift 22',
             start_src,
         )
         self.assertIn('GLP_FILE="$(expand "$GLP_IN")"', start_src)
@@ -718,6 +734,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('[ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"', start_src)
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
+        # Both write to the end of the log, so the server cannot overwrite WATCHDOG_KILL.
+        self.assertIn('"$@" >>"$LOG" 2>&1 </dev/null 9>&- &', start_src)
+        self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_vision_default_on_and_flags(self):
         # Default: vision is ON (zero-copy across all 4 ranks)
@@ -810,7 +829,8 @@ class LauncherTests(unittest.TestCase):
                              ("v0.15.0", True), ("v0150", True),
                              ("v0.16.0", True), ("v0160", True),
                              ("v0.17.0", True), ("v0170", True),
-                             ("v0.18.0", False), ("v0180", False)):
+                             ("v0.18.0", False), ("v0180", False),
+                             ("v1.0.0", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -843,7 +863,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.18.0 TP4", out)
+        self.assertIn(f"{VERSION} TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

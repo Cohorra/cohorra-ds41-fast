@@ -19,6 +19,9 @@
 #include <dlfcn.h>
 #include <sys/ioctl.h>
 #endif
+#if defined(DS41_USE_CUDART)
+#include <cuda_runtime.h>
+#endif
 
 namespace ds41::gb10_carveout {
 
@@ -329,6 +332,7 @@ using CuDevicePtr               = uint64_t;
 using CuMemGenericAllocHandle   = uint64_t;
 
 inline constexpr CuResult kCudaSuccess                        = 0;
+inline constexpr int      kCuDeviceAttributeIntegrated        = 18; // CU_DEVICE_ATTRIBUTE_INTEGRATED == cudaDevAttrIntegrated
 inline constexpr int      kCuMemHandleTypePosixFileDescriptor = 1;
 inline constexpr int      kCuMemLocationTypeDevice            = 1;
 inline constexpr int      kCuMemAccessFlagsProtReadWrite      = 3;
@@ -346,6 +350,7 @@ struct CuMemAccessDesc {
 struct CudaDriverVmmApi {
     void* lib = nullptr;
     CuResult (*cuDeviceGet)(int*, int) = nullptr;
+    CuResult (*cuDeviceGetAttribute)(int*, int, int) = nullptr;
     CuResult (*cuDeviceGetUuid)(void*, int) = nullptr;
     CuResult (*cuMemImportFromShareableHandle)(CuMemGenericAllocHandle*, void*, int) = nullptr;
     CuResult (*cuMemAddressReserve)(CuDevicePtr*, size_t, size_t, CuDevicePtr, uint64_t) = nullptr;
@@ -362,8 +367,9 @@ struct CudaDriverVmmApi {
         lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) return false;
         auto sym = [&](const char* name) noexcept -> void* { return ::dlsym(lib, name); };
-        cuDeviceGet     = reinterpret_cast<decltype(cuDeviceGet)>(sym("cuDeviceGet"));
-        cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(sym("cuDeviceGetUuid_v2"));
+        cuDeviceGet          = reinterpret_cast<decltype(cuDeviceGet)>(sym("cuDeviceGet"));
+        cuDeviceGetAttribute = reinterpret_cast<decltype(cuDeviceGetAttribute)>(sym("cuDeviceGetAttribute"));
+        cuDeviceGetUuid      = reinterpret_cast<decltype(cuDeviceGetUuid)>(sym("cuDeviceGetUuid_v2"));
         if (!cuDeviceGetUuid) cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(sym("cuDeviceGetUuid"));
         cuMemImportFromShareableHandle = reinterpret_cast<decltype(cuMemImportFromShareableHandle)>(
             sym("cuMemImportFromShareableHandle"));
@@ -418,6 +424,29 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!vmm_.load()) {
             if (reason_out) *reason_out = "libcuda_vmm_unavailable";
+            return false;
+        }
+
+        // Fail closed on discrete PCIe GPUs: GB10 display scanout carve-out reclamation via
+        // NV_ESC_RM_ALLOC(NV01_MEMORY_SYSTEM) is ONLY valid on integrated unified-memory SoCs
+        // (cudaDevAttrIntegrated == 1). Never allocate hot device tensors in PCIe system RAM.
+        const int target_dev = std::max(0, cfg.cuda_device);
+        int is_integrated = 0;
+        bool integrated_checked = false;
+#if defined(DS41_USE_CUDART)
+        if (cudaDeviceGetAttribute(&is_integrated, cudaDevAttrIntegrated, target_dev) == cudaSuccess) {
+            integrated_checked = true;
+        }
+#endif
+        if (!integrated_checked && vmm_.cuDeviceGet != nullptr && vmm_.cuDeviceGetAttribute != nullptr) {
+            int cu_dev = 0;
+            if (vmm_.cuDeviceGet(&cu_dev, target_dev) == kCudaSuccess &&
+                vmm_.cuDeviceGetAttribute(&is_integrated, kCuDeviceAttributeIntegrated, cu_dev) == kCudaSuccess) {
+                integrated_checked = true;
+            }
+        }
+        if (!integrated_checked || is_integrated != 1) {
+            if (reason_out) *reason_out = "non_integrated_gpu_skip_carveout";
             return false;
         }
 
@@ -825,7 +854,7 @@ bool Gb10DisplayCarveoutPool::init(
     release();
 
     const char* effective_env = env_override ? env_override : std::getenv("DS41_GB10_DISPLAY_CARVEOUT");
-    if (effective_env && !resolve_carveout_enabled(effective_env)) {
+    if (effective_env ? !resolve_carveout_enabled(effective_env) : (!backend_ && !resolve_carveout_enabled(nullptr))) {
         status_reason_ = "disabled_by_env";
         return false;
     }
