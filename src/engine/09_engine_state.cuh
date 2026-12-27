@@ -85,7 +85,9 @@ struct ds41_engine_t {
     bool fatal_faulted = false; // Latched on fatal distributed teardown so direct C ABI callers fail closed.
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
+    bool prefill_tail_balance = ds41::prefill_tail_balance_from_env();
     ds41::PrefillFairness prefill_fairness{};
+    int32_t prefill_even_rows = 0; // DS41_PREFILL_EVEN_ROWS (default 0), rank 0 cuts chunks for all ranks
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
@@ -161,6 +163,9 @@ struct ds41_engine_t {
     ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
+    ds41::c1_wide15::WideDraft15Config c1_wide15_cfg{}; // Opt-in DS41_C1_WIDE_DRAFT_15 (default 0): B==1 K_total<=15
+    ds41::c1_template::TemplateDraftConfig c1_template_draft_cfg{}; // Opt-in DS41_C1_TEMPLATE_DRAFT (default 0): B==1 template/numeric-delta
+    ds41::c1_template::TemplateDrafter c1_template_drafter{};       // Rank-0 vocab numeric map + allocation-free template drafter
     ds41::c1::C1SpecStats   c1_spec_stats{};
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
@@ -209,6 +214,7 @@ struct ds41_engine_t {
     uint64_t exact_bv_rr_cursor = 0u; // Dedicated rotation cursor for BINV exact-BV microbatches (immune to prefill-slice skips)
     bool glp_rr_prefer_steered = false; // Fair round-robin class alternation for concurrent stock + GLP decode steps
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
+    bool spec_mem_tail_only = ds41::explicit_opt_in("DS41_SPEC_MEM_TAIL_ONLY");
     std::string spec_mem_path;
     ds41::spec_mem::PersistentSpecMemory spec_memory;
     ds41::corpus_suffix::CorpusSuffixConfig corpus_suffix_cfg{};        // Pass 28B: DS41_CORPUS_SUFFIX / PATH
@@ -233,6 +239,9 @@ struct ds41_engine_t {
     uint64_t trace_dump_step = 0u;
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
     bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
+    ds41::dspark_vocab_prune::Config dspark_vocab_prune_cfg{};     // Opt-in DS41_DSPARK_VOCAB_PRUNE=1 (default 0)
+    uint64_t                         dspark_vocab_prune_lut_digest = 0ULL;
+    bool                             dspark_vocab_prune_ready      = false;
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
     // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.
@@ -275,6 +284,7 @@ struct ds41_engine_t {
     bool kv_vmm_worker_pressure = false;
     uint32_t kv_vmm_next_tx_id = 1u;
     std::chrono::steady_clock::time_point kv_vmm_last_grow{};
+    ds41::kv_vmm::GrowPace                kv_vmm_grow_pace{};
     std::chrono::steady_clock::time_point kv_vmm_last_shrink_tick{};
     std::chrono::steady_clock::time_point kv_vmm_last_probe{};
     std::vector<int32_t> kv_vmm_scratch_slabs;
@@ -444,6 +454,26 @@ struct ds41_engine_t {
     GpuWorkspace gpu;
 
     ds41_metrics_t metrics{};
+    // Fixed ring retaining final prefix-cache outcomes after request completion so
+    // ds41_engine_prefix_info still reports post-hold reuse even for 1-token completions.
+    struct CompletedPrefixEntry {
+        uint64_t request_id = 0ULL;
+        ds41_prefix_info_t info{};
+        bool valid = false;
+    };
+    static constexpr size_t kCompletedPrefixRingSize = 64u;
+    CompletedPrefixEntry completed_prefix_ring[kCompletedPrefixRingSize]{};
+    size_t completed_prefix_ring_head = 0u;
+    void record_completed_prefix_locked(uint64_t req_id, const ActiveReq& r) noexcept {
+        auto& slot = completed_prefix_ring[completed_prefix_ring_head % kCompletedPrefixRingSize];
+        completed_prefix_ring_head++;
+        slot.request_id = req_id;
+        slot.info = ds41_prefix_info_t{};
+        slot.info.kind = r.prefix_kind;
+        slot.info.reused_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
+        slot.info.prompt_tokens = static_cast<uint32_t>(r.prompt.size());
+        slot.valid = true;
+    }
     uint64_t startup_digest = 0xD541121400000100ULL;
     std::string engine_name = "ds41-fast-sm121a-v0.5-bringup";
     int pin_cpu_core = -1;

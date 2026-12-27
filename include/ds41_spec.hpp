@@ -3741,10 +3741,10 @@ struct GlobalScoredPrefixBudget {
     }
 
     // Pass 17I / 20C: Canonical CUDA-Graph bucket snapping for multi-user B >= 2 (`DS41_B18_SNAP_CANONICAL_M=1` default).
-    // Matches `ds41::runtime::kCanonicalDecodeBuckets` (M <= 192, 11 buckets covering M = 9..64, incl. M=36!).
+    // Matches `ds41::runtime::kCanonicalDecodeBuckets` (26 entries through M=192, incl. M=36, 72, 112!).
     static constexpr int kCanonicalSnapMaxM = kVerifyRows;
-    static constexpr std::array<int, 24> kCanonicalSnapBuckets = {
-        1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
+    static constexpr std::array<int, 26> kCanonicalSnapBuckets = {
+        1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192
     };
 
     static constexpr bool is_canonical_snap_bucket(int m) noexcept {

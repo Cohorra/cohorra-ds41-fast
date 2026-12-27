@@ -184,11 +184,32 @@ void test_basic_and_edge_cases() {
     assert(r.tokens[3] == 102);
     assert(r.tokens[4] == 103);
 
-    // Cap clamping: cap=0 -> 0, cap=2 -> 2, cap=99 -> clamped to 8.
+    // Cap clamping: cap=0 -> 0, cap=2 -> 2, cap=99 -> clamped to kMaxDraft (15) / avail (5).
     assert(idx->propose(0).count == 0u);
     const PldResult r2 = idx->propose(2);
     assert(r2.count == 2u && r2.tokens[0] == 200 && r2.tokens[1] == 100);
     assert(idx->propose(99).count == 5u);
+
+    // Wide drafting caps 9..15 and clamp above kMaxDraft (15).
+    static_assert(PldResult::kMaxDraft == 15, "PldResult::kMaxDraft must be 15");
+    idx->reset();
+    std::vector<int32_t> wide_seq;
+    wide_seq.push_back(401); wide_seq.push_back(402); wide_seq.push_back(403); wide_seq.push_back(404);
+    for (int i = 0; i < 20; ++i) wide_seq.push_back(7000 + i);
+    wide_seq.push_back(401); wide_seq.push_back(402); wide_seq.push_back(403); wide_seq.push_back(404);
+    idx->append_batch(wide_seq.data(), wide_seq.size());
+    for (int cap = 9; cap <= 15; ++cap) {
+        const PldResult rw = idx->propose(cap);
+        assert(rw.count == static_cast<uint8_t>(cap));
+        assert(rw.match_len == 4u);
+        for (int j = 0; j < cap; ++j) {
+            assert(rw.tokens[j] == 7000 + j);
+        }
+        assert_eq(rw, brute_force_reference(wide_seq, cap));
+    }
+    const PldResult rw_over = idx->propose(32);
+    assert(rw_over.count == 15u);
+    assert(rw_over.tokens[0] == 7000 && rw_over.tokens[14] == 7014);
 
     // Single repeated token: [7,7,7,7,7] -> cand=3, continuation is tokens[4]=7 (count=1, no extrapolation!).
     idx->reset();
@@ -342,7 +363,7 @@ void test_ring_wraparound_and_expiration() {
     assert(after_exp.count == 8u);
     assert(after_exp.tokens[0] == 200000 && after_exp.tokens[7] == 200007);
 
-    // Pattern straddling the exact 65535 -> 0 ring boundary!
+    // Pattern straddling the exact 65535 -> 0 ring boundary (including wide cap=15)!
     idx->reset();
     hist.clear();
     for (int i = 0; i < 65534; ++i) {
@@ -350,7 +371,11 @@ void test_ring_wraparound_and_expiration() {
         idx->append(tok);
         hist.push_back(tok);
     }
-    const int32_t wrap_pat[12] = {8801, 8802, 8803, 8804, 8805, 8806, 8807, 8808, 8809, 8810, 8811, 8812};
+    const int32_t wrap_pat[19] = {
+        8801, 8802, 8803, 8804,
+        8805, 8806, 8807, 8808, 8809, 8810, 8811, 8812,
+        8813, 8814, 8815, 8816, 8817, 8818, 8819
+    };
     for (int32_t t : wrap_pat) {
         idx->append(t);
         hist.push_back(t);
@@ -367,6 +392,10 @@ void test_ring_wraparound_and_expiration() {
     assert_eq(r_wrap, brute_force_reference(hist, 8));
     assert(r_wrap.count == 8u);
     assert(r_wrap.tokens[0] == 8805 && r_wrap.tokens[7] == 8812);
+    const PldResult r_wrap15 = idx->propose(15);
+    assert_eq(r_wrap15, brute_force_reference(hist, 15));
+    assert(r_wrap15.count == 15u);
+    assert(r_wrap15.tokens[0] == 8805 && r_wrap15.tokens[14] == 8819);
 
     // Oversized append_batch (> 65536 tokens) on both fresh and non-empty indexes.
     std::vector<int32_t> big(100000u);
@@ -391,7 +420,7 @@ void test_differential_oracle() {
         idx->append(tok);
         hist.push_back(tok);
         if (step % 3 == 0) {
-            const int cap = 1 + static_cast<int>(rng.next() % 8u);
+            const int cap = 1 + static_cast<int>(rng.next() % 15u);
             const PldResult got = idx->propose(cap);
             const PldResult ref = brute_force_reference(hist, cap);
             assert_eq(got, ref);
@@ -436,12 +465,24 @@ void test_request_isolation_and_tail_compat() {
     assert(req_a->propose(4).count == 4u);
     assert(req_b->propose(4).count == 0u);
 
-    // propose_for_tail queries committed history without mutating index.
+    // propose_for_tail queries committed history without mutating index (including cap=15).
     const uint32_t end_before = req_a->size();
     const int32_t q[4] = {1, 2, 3, 4};
     const PldResult rt = req_a->propose_for_tail(q, 4, 4);
     assert(req_a->size() == end_before);
     assert(rt.count == 4u && rt.tokens[0] == 5 && rt.tokens[3] == 8);
+
+    auto req_wide = std::make_unique<PromptLookup>();
+    const int32_t q_wide[4] = {501, 502, 503, 504};
+    req_wide->append_batch(q_wide, 4);
+    for (int i = 0; i < 18; ++i) req_wide->append(9000 + i);
+    const uint32_t end_wide = req_wide->size();
+    const PldResult rt15 = req_wide->propose_for_tail(q_wide, 4, 15);
+    assert(req_wide->size() == end_wide);
+    assert(rt15.count == 15u && rt15.match_len == 4u);
+    for (int j = 0; j < 15; ++j) assert(rt15.tokens[j] == 9000 + j);
+    const PldResult rt25 = req_wide->propose_for_tail(q_wide, 4, 25);
+    assert(rt25.count == 15u && rt25.tokens[14] == 9014);
 }
 
 void test_zero_alloc_and_latency_bench() {

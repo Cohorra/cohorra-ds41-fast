@@ -138,6 +138,31 @@ inline uint64_t fold_dspark_k7_protect_agreement(uint64_t digest, bool on) noexc
     return digest;
 }
 
+// Opt-in Tensor-Core FlashMLA DSpark bidirectional attention (`DS41_DSPARK_TC_ATTN=1`, default 0).
+// Strict "1" opt-in; 0ULL digest when OFF so default cluster startup agreement is bit-identical.
+inline bool parse_dspark_tc_attn_str(const char* raw) noexcept {
+    return (raw != nullptr) && (raw[0] == '1') && (raw[1] == '\0');
+}
+
+inline bool env_dspark_tc_attn() noexcept {
+    return parse_dspark_tc_attn_str(std::getenv("DS41_DSPARK_TC_ATTN"));
+}
+
+inline constexpr uint64_t kDsparkTcAttnStartupTag = 0x4453544341543031ULL; // "DSTCAT01"
+
+inline constexpr uint64_t dspark_tc_attn_digest_u64(bool on) noexcept {
+    return on ? kDsparkTcAttnStartupTag : 0ULL;
+}
+
+inline uint64_t fold_dspark_tc_attn_agreement(uint64_t digest, bool on) noexcept {
+    if (!on) return digest;
+    for (int shift = 0; shift < 64; shift += 8) {
+        digest ^= (kDsparkTcAttnStartupTag >> shift) & 0xFFULL;
+        digest *= 1099511628211ULL;
+    }
+    return digest;
+}
+
 #ifdef __CUDACC__
 #define DS41_PREDRAFT_HD __host__ __device__
 #else

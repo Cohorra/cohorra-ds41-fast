@@ -199,6 +199,10 @@ struct KvView {
     T *mla, *index;
     uint8_t* fp4;
     longctx::PackedIndexPage* packed;
+    // Flat batch-row snapshot/even-carry layout offsets (-1 => legacy slot-indexed host test image).
+    int snap_row_off = -1;
+    int even_primary_off = -1;
+    int even_fork_off[kMaxForks] = {-1, -1, -1, -1};
 
     DS41_C1_HD bool apply(const Plan& p, const Packet& r, int block, int tid) const {
         const int fork = r.committed_fork();
@@ -215,7 +219,9 @@ struct KvView {
             const int dst = p.slot * layers + layer;
             const T* src = replace
                 ? ring + (size_t(sibling * layers + layer) * kSwaWindow + lane) * kHeadDim
-                : snapshot + (size_t(dst) * kv_layout::kMaxSpecSnapRing + row) * kHeadDim;
+                : (snap_row_off >= 0
+                    ? snapshot + (size_t(layer) * kv_layout::kMaxSpecSnapRows + (snap_row_off + row)) * kHeadDim
+                    : snapshot + (size_t(dst) * kv_layout::kMaxSpecSnapRing + row) * kHeadDim);
             for (int d = tid; d < kHeadDim; d += 256)
                 ring[(size_t(dst) * kSwaWindow + lane) * kHeadDim + d] = src[d];
             return true;
@@ -241,7 +247,13 @@ struct KvView {
                 // Partial fork acceptance needs the recorded even row on
                 // the fork slot, relative to its own snapshot base.
                 const int base = use_fork ? start : p.base;
-                from = from * kv_layout::kMaxSpecEvenSlots + ((len - 1 - base) >> 1);
+                const int e_idx = (len - 1 - base) >> 1;
+                const int flat_off = use_fork ? even_fork_off[fork] : even_primary_off;
+                if (flat_off >= 0) {
+                    from = source * kv_layout::kMaxSpecEvenTotal + flat_off + e_idx;
+                } else {
+                    from = from * kv_layout::kMaxSpecEvenSlots + e_idx;
+                }
                 if (even_pos[from] != len - 1) return false;
             }
             for (int d = tid; d < kHeadDim; d += 256) {

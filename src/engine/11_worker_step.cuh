@@ -633,6 +633,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 // vote rolls the child back locally and is not an error.
                 const bool well_formed = positions.size() >= 3u;
                 const bool l20 = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagL20) != 0u;
+                const bool l20_glp_active = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagGlpDisable) == 0u;
                 bool committed = false;
                 if (!prefix_resume_apply_and_vote_locked(
                         engine, reset_slot_id,
@@ -640,7 +641,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         well_formed ? positions[0] : 0,
                         well_formed ? positions[l20 ? 0 : 1] : 0,
                         // Never 0 with the flag: a rejected command must roll back the store here too.
-                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0)) {
+                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0, l20_glp_active)) {
                     return DS41_ERR_INTERNAL;
                 }
                 return DS41_OK;
@@ -1299,11 +1300,12 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             const int M = static_cast<int>(token_ids.size());
             const bool sample_last = (fwd_flags & 1u) != 0u;
             const bool score_last_row = (fwd_flags & 2u) != 0u;
+            const int32_t top_k = static_cast<int32_t>((fwd_flags >> 8) & 0xFFu);
             bool numerical_fault = false;
             std::string lperr;
             if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(
                     reset_slot_id, token_ids.data(), M, nullptr, sample_last, score_last_row,
-                    nullptr, nullptr, &numerical_fault, &lperr)) {
+                    nullptr, nullptr, &numerical_fault, &lperr, top_k, nullptr, nullptr)) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u compute_chunk_prompt_logprobs failed: %s\n",
                              engine->cfg.rank, lperr.c_str());
                 return DS41_ERR_INTERNAL;

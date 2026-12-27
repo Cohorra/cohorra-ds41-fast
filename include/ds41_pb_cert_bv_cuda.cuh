@@ -450,6 +450,7 @@ void pb_cert_base_gemv_kernel(
 
     __shared__ float sm_ub[4][M_FIXED];
     if (lane < M_FIXED) sm_ub[wid][lane] = -INFINITY;
+    __syncwarp();
 
     if (v < layout.V_local) {
         const uint64_t ef = pbc_evict_first_pol();
@@ -550,6 +551,7 @@ void pb_cert_base_gemv_kernel(
                     vo += __shfl_down_sync(0xFFFFFFFFu, vo, off);
                     vr += __shfl_down_sync(0xFFFFFFFFu, vr, off);
                 }
+                __syncwarp();
                 if (lane == 0) {
                     const float z_hat = fmaf(vr, rsc, vo);
                     z_hat_out[static_cast<size_t>(m) * static_cast<size_t>(layout.V_local) + v] = z_hat;

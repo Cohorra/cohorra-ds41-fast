@@ -1012,7 +1012,8 @@ void dspark_markov_asym_p17f_part_kernel(
     const float* __restrict__ mk_head_sc = nullptr,
     const float* __restrict__ mk_scale_vec = nullptr,
     const uint64_t* __restrict__ seeds = nullptr,
-    const uint64_t* __restrict__ seq_pos_base = nullptr
+    const uint64_t* __restrict__ seq_pos_base = nullptr,
+    const int32_t* __restrict__ prune_to_global = nullptr
 ) {
     static_assert(MAX_D_MK == 256 || MAX_D_MK == 512, "MAX_D_MK must be 256 or 512");
     static_assert(K_LOCAL >= 1 && K_LOCAL <= ds41::gumbel_top8::kAsymMaxRankCands,
@@ -1362,8 +1363,11 @@ void dspark_markov_asym_p17f_part_kernel(
         // Phase B: Coalesced `base_logits + mk` + Zero-Heap Parallel Wave Top-K & Residual LSE!
         if constexpr (V_TILE == 32) {
             const int v = v_base + lane;
-            const int32_t gid = vocab_off + v;
-            const bool v_ok = tile_ok && (lane < r_lim);
+            const bool in_range = tile_ok && (lane < r_lim);
+            const int32_t gid = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid >= 0);
 
             // The paired C1 specialization reuses the same base logit in
             // addition to sharing both INT8 weight loads above.
@@ -1609,7 +1613,11 @@ void dspark_markov_asym_p17f_part_kernel(
             const int half = lane >> 4;
             const int l16  = lane & 15;
             const int v    = v_base + l16;
-            const bool v_ok = tile_ok && (l16 < r_lim);
+            const bool in_range = tile_ok && (l16 < r_lim);
+            const int32_t gid_s1 = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid_s1 >= 0);
 
             #pragma unroll 1
             for (int bp = 0; bp < bc_cur; bp += 2) {
@@ -1664,10 +1672,13 @@ void dspark_markov_asym_p17f_part_kernel(
                     if (t_loc < wave_tiles) {
                         const int gv = (t_wave + t_loc) * 16 + c_loc;
                         if (gv < V_local) {
+                            const int32_t gid = (prune_to_global != nullptr)
+                                ? __ldg(prune_to_global + gv)
+                                : (vocab_off + gv);
                             const float lv = sm_mk[t_loc][bi][c_loc];
-                            if (isfinite(lv)) {
+                            if (gid >= 0 && isfinite(lv)) {
                                 rv[e]  = lv;
-                                rid[e] = vocab_off + gv;
+                                rid[e] = gid;
                                 if (!has_prev || ds41::gumbel_top8::cand_better(lv, rid[e], kth_v, kth_id)) {
                                     any_beat_lane = true;
                                 }
@@ -1694,6 +1705,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     if (do_hyb_bi) {
                         pv  = (has_prev && lane < K_HYB_TOT) ? sm_top_v[bi][lane]  : neg_inf;
                         pid = (has_prev && lane < K_HYB_TOT) ? sm_top_id[bi][lane] : -1;
+                        __syncwarp();
                         #pragma unroll
                         for (int k = 0; k < K_CLEAN_HYB; ++k) {
                             float   cv  = pv;
@@ -1763,6 +1775,7 @@ void dspark_markov_asym_p17f_part_kernel(
                 if (!do_hyb_bi) {
                     pv  = (has_prev && lane < K_LOCAL) ? sm_top_v[bi][lane]  : neg_inf;
                     pid = (has_prev && lane < K_LOCAL) ? sm_top_id[bi][lane] : -1;
+                    __syncwarp();
                     did_extract = (!has_prev || (__any_sync(0xFFFFFFFFu, any_beat_lane) != 0));
                     if (did_extract) {
                         #pragma unroll
@@ -1820,6 +1833,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     for (int off = 16; off > 0; off >>= 1) {
                         lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
                     }
+                    __syncwarp();
                     if (lane == 0) {
                         float tm = sm_res_max[bi];
                         float ts = sm_res_sum[bi];
@@ -2327,8 +2341,9 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         has_dup_id = (__shfl_sync(0xFFFFFFFFu, has_dup_id ? 1 : 0, 0) != 0);
         n_valid    = __shfl_sync(0xFFFFFFFFu, n_valid, 0);
         gather_done = !has_dup_id;
-    } else if (shared_gumbel_on && cfg.hybrid_toprace && w == 4) {
-        // Pass 23B: 0-stack warp-parallel 48->16 Hybrid `Clean-12 U Race-4` merge!
+    } else if (w == 4) {
+        // Pass 23B: 0-stack warp-parallel 48->16 merge for BOTH Hybrid (`Clean-12 U Race-4`)
+        // AND Clean/Greedy (`Clean-16`, hot path under symmetric `K_LOCAL=12` DS41_DSPARK_VOCAB_PRUNE=1)!
         // Lanes 0..31 hold slot `idx0 = lane` (0..31); lanes 0..15 also hold `idx1 = lane + 32` (32..47).
         float   v0  = neg_inf_f, v1  = neg_inf_f;
         int32_t id0 = -1,        id1 = -1;
@@ -2371,68 +2386,92 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
                               + __popc(__ballot_sync(0xFFFFFFFFu, id1 >= 0));
 
         if (!has_dup_id && n_total > kTop16MaxCands) {
-            // 1. 12 warp-parallel Clean argmax rounds -> `sm_cands[0..11]`
-            #pragma unroll
-            for (int k = 0; k < kHybridMergeCleanK; ++k) {
-                float   bv  = v0;
-                int32_t bid = id0;
-                if (cand_better(v1, id1, bv, bid)) { bv = v1; bid = id1; }
-                detail_p17f::warp_argmax_step<Fast>(bv, bid);
-                if (lane == 0) {
-                    sm_cands[k].logit = bv;
-                    sm_cands[k].id    = bid;
-                }
-                if (bid >= 0) {
-                    if (id0 == bid) { v0 = neg_inf_f; id0 = -1; }
-                    if (id1 == bid) { v1 = neg_inf_f; id1 = -1; }
-                }
-            }
-
-            // 2. Parallel Philox Gumbel race score for remaining untaken slots (<= 2 calls/lane!)
-            float s0 = (id0 >= 0)
-                ? hybrid_race_score_f32(v0, inv_t, seed, seq_pos, static_cast<uint32_t>(id0))
-                : neg_inf_f;
-            float s1 = (id1 >= 0)
-                ? hybrid_race_score_f32(v1, inv_t, seed, seq_pos, static_cast<uint32_t>(id1))
-                : neg_inf_f;
-
-            // Subnormal temperature can overflow inv_tf to +inf -> 0 * +inf = NaN race scores.
-            // Route nonfinite race scores through the 0-stack __shared__ serial gather below so
-            // GPU matches CPU sequential `race_better` tie-breaking 0-ULP!
-            const bool any_nonfinite_race = (__any_sync(
-                0xFFFFFFFFu,
-                ((id0 >= 0 && !gt8_isfinite_f32(s0)) || (id1 >= 0 && !gt8_isfinite_f32(s1))) ? 1 : 0) != 0);
-
-            if (!any_nonfinite_race) {
-                // 3. 4 warp-parallel Race argmax rounds -> `sm_cands[12..15]`
+            bool parallel_ok = true;
+            if (shared_gumbel_on && cfg.hybrid_toprace) {
+                // 1. 12 warp-parallel Clean argmax rounds -> `sm_cands[0..11]`
                 #pragma unroll
-                for (int k = kHybridMergeCleanK; k < kTop16MaxCands; ++k) {
-                    float   bs  = s0;
+                for (int k = 0; k < kHybridMergeCleanK; ++k) {
                     float   bv  = v0;
                     int32_t bid = id0;
-                    if (race_better(s1, id1, bs, bid)) { bs = s1; bv = v1; bid = id1; }
-                    detail_p17f::warp_argmax_race_step<Fast>(bs, bv, bid);
+                    if (cand_better(v1, id1, bv, bid)) { bv = v1; bid = id1; }
+                    detail_p17f::warp_argmax_step<Fast>(bv, bid);
                     if (lane == 0) {
                         sm_cands[k].logit = bv;
                         sm_cands[k].id    = bid;
                     }
                     if (bid >= 0) {
-                        if (id0 == bid) { s0 = neg_inf_f; v0 = neg_inf_f; id0 = -1; }
-                        if (id1 == bid) { s1 = neg_inf_f; v1 = neg_inf_f; id1 = -1; }
+                        if (id0 == bid) { v0 = neg_inf_f; id0 = -1; }
+                        if (id1 == bid) { v1 = neg_inf_f; id1 = -1; }
                     }
                 }
-                __syncwarp();
 
-                // 4. Sort chosen 16 candidates descending by clean logit `v` (exact `v_max` & `gap12`!)
-                if (lane < kNumCands) {
-                    float   mv  = sm_cands[lane].logit;
-                    int32_t mid = sm_cands[lane].id;
-                    detail_p17f::bitonic_sort_16_desc(mv, mid, lane);
-                    sm_cands[lane].logit = mv;
-                    sm_cands[lane].id    = mid;
+                // 2. Parallel Philox Gumbel race score for remaining untaken slots (<= 2 calls/lane!)
+                float s0 = (id0 >= 0)
+                    ? hybrid_race_score_f32(v0, inv_t, seed, seq_pos, static_cast<uint32_t>(id0))
+                    : neg_inf_f;
+                float s1 = (id1 >= 0)
+                    ? hybrid_race_score_f32(v1, inv_t, seed, seq_pos, static_cast<uint32_t>(id1))
+                    : neg_inf_f;
+
+                // Subnormal temperature can overflow inv_tf to +inf -> 0 * +inf = NaN race scores.
+                // Route nonfinite race scores through the 0-stack __shared__ serial gather below so
+                // GPU matches CPU sequential `race_better` tie-breaking 0-ULP!
+                const bool any_nonfinite_race = (__any_sync(
+                    0xFFFFFFFFu,
+                    ((id0 >= 0 && !gt8_isfinite_f32(s0)) || (id1 >= 0 && !gt8_isfinite_f32(s1))) ? 1 : 0) != 0);
+
+                if (any_nonfinite_race) {
+                    parallel_ok = false;
+                } else {
+                    // 3. 4 warp-parallel Race argmax rounds -> `sm_cands[12..15]`
+                    #pragma unroll
+                    for (int k = kHybridMergeCleanK; k < kTop16MaxCands; ++k) {
+                        float   bs  = s0;
+                        float   bv  = v0;
+                        int32_t bid = id0;
+                        if (race_better(s1, id1, bs, bid)) { bs = s1; bv = v1; bid = id1; }
+                        detail_p17f::warp_argmax_race_step<Fast>(bs, bv, bid);
+                        if (lane == 0) {
+                            sm_cands[k].logit = bv;
+                            sm_cands[k].id    = bid;
+                        }
+                        if (bid >= 0) {
+                            if (id0 == bid) { s0 = neg_inf_f; v0 = neg_inf_f; id0 = -1; }
+                            if (id1 == bid) { s1 = neg_inf_f; v1 = neg_inf_f; id1 = -1; }
+                        }
+                    }
+                    __syncwarp();
+
+                    // 4. Sort chosen 16 candidates descending by clean logit `v` (exact `v_max` & `gap12`!)
+                    if (lane < kNumCands) {
+                        float   mv  = sm_cands[lane].logit;
+                        int32_t mid = sm_cands[lane].id;
+                        detail_p17f::bitonic_sort_16_desc(mv, mid, lane);
+                        sm_cands[lane].logit = mv;
+                        sm_cands[lane].id    = mid;
+                    }
                 }
+            } else {
+                // Clean/Greedy 48->16: 16 warp-parallel Clean argmax rounds -> already sorted descending!
+                #pragma unroll
+                for (int k = 0; k < kTop16MaxCands; ++k) {
+                    float   bv  = v0;
+                    int32_t bid = id0;
+                    if (cand_better(v1, id1, bv, bid)) { bv = v1; bid = id1; }
+                    detail_p17f::warp_argmax_step<Fast>(bv, bid);
+                    if (lane == 0) {
+                        sm_cands[k].logit = bv;
+                        sm_cands[k].id    = bid;
+                    }
+                    if (bid >= 0) {
+                        if (id0 == bid) { v0 = neg_inf_f; id0 = -1; }
+                        if (id1 == bid) { v1 = neg_inf_f; id1 = -1; }
+                    }
+                }
+            }
 
-                // 5. Exact two-pass FP64 `extra_tail_lse` over remaining untaken slots (0-ULP == CPU!)
+            if (parallel_ok) {
+                // 5. Exact two-pass warp-parallel FP64 `extra_tail_lse` over remaining <=32 untaken slots!
                 const double x0 = (id0 >= 0) ? (static_cast<double>(v0) * inv_t) : neg_inf_d;
                 const double x1 = (id1 >= 0) ? (static_cast<double>(v1) * inv_t) : neg_inf_d;
                 double emax = (x0 > x1) ? x0 : x1;
@@ -3196,7 +3235,8 @@ inline void launch_dspark_markov_asym_p17f_part_k(
     const float* d_mk_head_sc = nullptr,
     const float* d_mk_scale_vec = nullptr,
     const uint64_t* d_seeds = nullptr,
-    const uint64_t* d_seq_pos_base = nullptr
+    const uint64_t* d_seq_pos_base = nullptr,
+    const int32_t* d_prune_to_global = nullptr
 ) {
     auto dispatch_i8 = [&](auto i8_tag) {
         constexpr bool I8 = decltype(i8_tag)::value;
@@ -3207,28 +3247,28 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else if (bc == 2 && base_stride == 0) {
                 dspark_markov_asym_p17f_part_kernel<2, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else if (bc <= 4) {
                 dspark_markov_asym_p17f_part_kernel<4, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else if (bc <= 8) {
                 dspark_markov_asym_p17f_part_kernel<8, 24, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else {
                 const int y_tiles = (bc + 15) / 16;
                 dspark_markov_asym_p17f_part_kernel<16, 16, 16, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
@@ -3236,7 +3276,7 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             }
         } else {
             if (bc == 1) {
@@ -3245,14 +3285,14 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else if (bc <= 4) {
                 dspark_markov_asym_p17f_part_kernel<4, 24, 32, 512, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             } else {
                 const int y_tiles = (bc + 7) / 8;
                 dspark_markov_asym_p17f_part_kernel<8, 16, 32, 512, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
@@ -3260,7 +3300,7 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, d_prune_to_global);
             }
         }
     };
@@ -3295,7 +3335,8 @@ inline void launch_dspark_markov_asym_p17f_part(
     const float* d_mk_scale_vec = nullptr,
     const uint64_t* d_seeds = nullptr,
     const uint64_t* d_seq_pos_base = nullptr,
-    int k_race_local = 0
+    int k_race_local = 0,
+    const int32_t* d_prune_to_global = nullptr
 ) {
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr);
     if (use_hyb) {
@@ -3304,25 +3345,29 @@ inline void launch_dspark_markov_asym_p17f_part(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base,
+                d_prune_to_global);
         } else if (k_local == 4) {
             launch_dspark_markov_asym_p17f_part_k<4, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base,
+                d_prune_to_global);
         } else if (k_local == 2) {
             launch_dspark_markov_asym_p17f_part_k<2, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base,
+                d_prune_to_global);
         } else {
             launch_dspark_markov_asym_p17f_part_k<1, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base,
+                d_prune_to_global);
         }
         return;
     }
@@ -3331,25 +3376,29 @@ inline void launch_dspark_markov_asym_p17f_part(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec,
+            nullptr, nullptr, d_prune_to_global);
     } else if (k_local == 4) {
         launch_dspark_markov_asym_p17f_part_k<4>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec,
+            nullptr, nullptr, d_prune_to_global);
     } else if (k_local == 2) {
         launch_dspark_markov_asym_p17f_part_k<2>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec,
+            nullptr, nullptr, d_prune_to_global);
     } else {
         launch_dspark_markov_asym_p17f_part_k<1>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec,
+            nullptr, nullptr, d_prune_to_global);
     }
 }
 

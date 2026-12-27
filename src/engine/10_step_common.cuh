@@ -207,6 +207,10 @@ inline void record_slot_history_locked(
             }
         }
     }
+    if (engine->use_tp4_runtime && engine->tp4_runtime.dspark_vocab_prune_ready() &&
+        token_ids != nullptr && M > 0) {
+        engine->tp4_runtime.stage_dspark_vocab_prune_tokens(token_ids, M);
+    }
 }
 
 // Pass 16N / Pass 28A: Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
@@ -888,7 +892,17 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
             h = mix(buf.data(), n * kEntry, h);
             if (n == 64 && kv.d_idx_k_packed_pool()) { // a partial page has undefined tail bytes
                 ok = ok && cudaMemcpy(ibuf.data(), kv.d_idx_k_packed_pool() + phys, ibuf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
-                hi = mix(ibuf.data(), ibuf.size(), hi);
+                // Values, not bytes: large local chunks encode a key a second time, with another block scale.
+                const auto* pg = reinterpret_cast<const ds41::longctx::PackedIndexPage*>(ibuf.data());
+                float key[128];
+                for (int e = 0; e < 64; ++e) {
+                    for (int d = 0; d < 128; ++d) {
+                        // + 0.0f: -0 and +0 have the same value.
+                        key[d] = ds41::kv_layout::unpack_fp4(pg->values[e], d,
+                                                            std::ldexp(1.0f, int(pg->scales[e][d >> 5]) - 127)) + 0.0f;
+                    }
+                    hi = mix(key, sizeof(key), hi);
+                }
             }
             if (p % 32 == 31) { add(comp, h); add(idx, hi); } // running hash every 2,048 entries
         }
@@ -1363,7 +1377,8 @@ inline bool prefix_resume_apply_and_vote_locked(
     int32_t replay_start,
     int32_t keep_len,
     bool* committed,
-    int32_t l20_prompt_len = 0
+    int32_t l20_prompt_len = 0,
+    bool glp_active = true
 ) {
     if (committed) *committed = false;
     if (!admission_preflush_all_ranks_locked(engine, "prefix_resume")) return false;
@@ -1399,6 +1414,7 @@ inline bool prefix_resume_apply_and_vote_locked(
         return false;
     }
     if (resumed && l20_prompt_len > 0) {
+        ds41::runtime::Ds41Tp4Runtime::StepGlpGuard l20_glp_guard(&engine->tp4_runtime, glp_active);
         std::string rerr;
         bool ran = false; // an exception on one rank must not leave the others waiting in a collective
         try { ran = engine->tp4_runtime.run_l20_resume(child_slot, &rerr); } catch (...) {}
@@ -1424,14 +1440,17 @@ inline bool resume_child_from_parked_lockstep_locked(
     int32_t child_slot,
     int32_t donor_slot,
     const ds41::prefix_resume::Plan& plan,
-    bool* committed
+    bool* committed,
+    bool glp_active = true
 ) {
     if (committed) *committed = false;
     if (!plan.found) return true;
     const bool l20 = plan.level == ds41::prefix_resume::kLevelL20;
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        uint32_t adopt_flags = l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume;
+        if (l20 && !glp_active) adopt_flags |= ds41::prefix_resume::kAdoptFlagGlpDisable;
         if (!engine->cluster.broadcast_adopt_parked(
-                child_slot, static_cast<int32_t>(l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume),
+                child_slot, static_cast<int32_t>(adopt_flags),
                 plan.replay_start, l20 ? plan.prompt_len : plan.keep_len, donor_slot)) {
             abort_cluster_fatal_locked(engine);
             return false;
@@ -1439,7 +1458,7 @@ inline bool resume_child_from_parked_lockstep_locked(
     }
     bool ok = false;
     if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok,
-                                             l20 ? plan.prompt_len : 0)) {
+                                             l20 ? plan.prompt_len : 0, glp_active)) {
         return false;
     }
     if (!ok) return true;
@@ -1557,6 +1576,7 @@ inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(con
         d.faulted = q.faulted() || engine->tp4_runtime.slot_state_faulted(q.slot_id);
         d.waiting = q.inflight_hold.active();
         d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused;
+        d.allow_tail_balance = !(q.has_vision || !q.images.empty());
         d.prov = engine->slot_resume_prov[static_cast<size_t>(q.slot_id)];
         out.push_back(d);
     }
@@ -1608,6 +1628,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     rq.level = engine->prefix_resume_level;
     rq.chunk = engine->max_prefill_chunk;
     rq.disp = prefix_dispatch_thresholds(engine, r.glp_active);
+    rq.tail_balance = engine->prefill_tail_balance && !r.has_vision && r.images.empty();
     const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(r.glp_active);
     pr::InflightChoice c = pr::choose_live_donor(rq, donors, [&](const pr::LiveDonor& d, int32_t common) {
         static const ds41::prefix_image::Marks kNoImages;
@@ -1670,7 +1691,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
                 // From the broadcast on, an exception must end in the terminal path: the ranks agree
                 // on the child's state and this request does not record it yet.
                 engine->step_committed_mutation = true;
-                if (!resume_child_from_parked_lockstep_locked(engine, r.slot_id, c.slot_id, c.plan, committed)) {
+                if (!resume_child_from_parked_lockstep_locked(engine, r.slot_id, c.slot_id, c.plan, committed, r.glp_active)) {
                     if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_inflight attach fatal");
                     return false;
                 }
@@ -2119,8 +2140,9 @@ inline bool kv_vmm_apply_sync_locked(
 
     // Coordinator refuses immediately if already faulted; workers that already received a valid
     // transaction participate with a negative vote when the control socket is still open so peers
-    // abort cleanly instead of timing out, then poison and fail.
-    if (is_coord && already_faulted) {
+    // abort cleanly instead of timing out, then poison and fail. The ring probe has already reached the
+    // workers here, and they are in the vote: rank 0 joins it with a no.
+    if (is_coord && already_faulted && cmd.op != kKvVmmOpProbeRing) {
         latch_kv_vmm_fatal_locked(engine, "coord sync called on faulted engine");
         return false;
     }
@@ -2149,14 +2171,29 @@ inline bool kv_vmm_apply_sync_locked(
         return engine->cluster.vmm_recv_coord(m, deadline);
     };
 
-    if (cmd.op == kKvVmmOpProbe) {
+    if (cmd.op == kKvVmmOpProbe || cmd.op == kKvVmmOpProbeRing) {
+        // No growth is under way here, so pages that were kept for its next try are in the way.
+        const size_t kept = !already_faulted && cmd.op == kKvVmmOpProbe ? pool->vmm_held_pages() : 0u;
+        const bool ready = !already_faulted && (kept == 0u || pool->vmm_drop_held_pages());
+        if (kept != 0u) {
+            size_t avail_mib = 0u;
+            (void)read_proc_memavailable_mib(avail_mib);
+            std::fprintf(stderr, "[ds41_kv_vmm] rank=%u tx=%u gave back %zu pages kept for a growth that was given up (MemAvailable=%zu MiB)\n",
+                         engine->cfg.rank, cmd.tx_id, kept, avail_mib);
+        }
         bool worker_press = false;
-        const bool ok = is_coord
+        // Ring votes do not wait for a draft that is already queued. Rank 0 asks about the workers only.
+        const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
+            return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
+        };
+        const bool ok = cmd.op == kKvVmmOpProbeRing
+            ? ds41::kv_vmm::run_ring_probe(ready, !is_coord && local_press != 0u, vote, &worker_press)
+            : is_coord
             ? ds41::kv_vmm::run_coord_ack_barrier(
-                  cmd.tx_id, n_workers, !already_faulted, local_press, send_w, recv_w, &worker_press)
+                  cmd.tx_id, n_workers, ready, local_press, send_w, recv_w, &worker_press)
             : ds41::kv_vmm::run_worker_ack_barrier(
-                  cmd.tx_id, !already_faulted, local_press, send_c, recv_c);
-        if (!ok || already_faulted) {
+                  cmd.tx_id, ready, local_press, send_c, recv_c);
+        if (!ok || !ready) {
             latch_kv_vmm_fatal_locked(engine, "pressure probe failed");
             return false;
         }
@@ -2172,7 +2209,9 @@ inline bool kv_vmm_apply_sync_locked(
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st);
+                // A rank that is still asking for pages when the deadline passes ends the engine for good on all nodes.
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2306,82 +2345,66 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     auto& pool = engine->tp4_runtime.kv_pool();
     if (!pool.vmm_enabled() || hard_need_free <= 0) return true;
 
-    const int desired_reserve = std::max(0, extra_reserve);
-    const auto& vcfg = pool.vmm_config();
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    auto& slabs = engine->kv_vmm_scratch_slabs;
+    struct Ops {
+        ds41_engine_t* engine;
+        ds41::runtime::Ds41KvPool& pool;
+        int32_t keep_slot;
+        bool allow_evict;
+        uint64_t floor_mib;
+        uint32_t last_tx = 0u;
 
-    auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
-        grew_out = false;
-        pool.vmm_state().select_slabs_to_map(target_free, headroom, slabs);
-        if (slabs.empty()) return true;
-        WireKvVmmCmd cmd{};
-        cmd.op = kKvVmmOpGrow;
-        cmd.n_slabs = static_cast<uint32_t>(slabs.size());
-        cmd.tx_id = engine->alloc_kv_vmm_tx_id();
-        cmd.flags = 0u;
-        cmd.floor_mib = floor_mib;
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-            if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
-                latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
-                if (fatal_out) *fatal_out = true;
+        int free_mapped() const { return pool.free_mapped_pages(); }
+        int free_total() const { return pool.total_pages() - pool.used_pages(); }
+        static ds41::kv_vmm::GrowPace::TimePoint now() { return std::chrono::steady_clock::now(); }
+
+        bool transact(uint32_t op, const std::vector<int32_t>& slabs, bool* committed) {
+            WireKvVmmCmd cmd{};
+            cmd.op = op;
+            cmd.n_slabs = static_cast<uint32_t>(slabs.size());
+            cmd.tx_id = last_tx = engine->alloc_kv_vmm_tx_id();
+            cmd.flags = 0u;
+            cmd.floor_mib = floor_mib;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0 &&
+                !engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
+                latch_kv_vmm_fatal_locked(engine, op == kKvVmmOpGrow ? "grow broadcast failed" : "release broadcast failed");
                 return false;
             }
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed, deadline);
         }
-        bool committed = false;
-        if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
-        }
-        if (committed) {
+        ds41::kv_vmm::GrowTry grow(int pages, int headroom) {
+            using ds41::kv_vmm::GrowTry;
+            auto& slabs = engine->kv_vmm_scratch_slabs;
+            pool.vmm_state().select_slabs_to_map(pages, headroom, slabs);
+            if (slabs.empty()) return GrowTry::kNothing;
+            bool committed = false;
+            if (!transact(kKvVmmOpGrow, slabs, &committed)) return GrowTry::kFatal;
+            if (!committed) return GrowTry::kRefused;
             engine->kv_vmm_last_grow = std::chrono::steady_clock::now();
-            grew_out = true;
+            return GrowTry::kCommitted;
         }
-        return true;
-    };
+        void slow_refusal(ds41::kv_vmm::GrowPace::TimePoint t0) const {
+            std::fprintf(stderr, "[ds41_kv_vmm] tx=%u was refused after %lld ms, free memory may be in small pieces: no extra pages for %lld s\n",
+                         last_tx, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now() - t0).count()),
+                         static_cast<long long>(ds41::kv_vmm::kGrowPauseMs / 1000));
+        }
+        // Every rank drops its kept pages before it answers a probe.
+        bool release() {
+            engine->kv_vmm_scratch_slabs.clear();
+            return transact(kKvVmmOpProbe, engine->kv_vmm_scratch_slabs, nullptr);
+        }
+        int evict() {
+            const int32_t victim = allow_evict ? engine->parked_mgr.select_lru_evict_slot(keep_slot) : -1;
+            if (victim < 0) return 0;
+            return evict_parked_slot_lockstep_locked(engine, victim) ? 1 : -1;
+        }
+    } ops{engine, pool, keep_slot, allow_evict, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)};
 
-    // Fast path: already have enough mapped free pages including reserve!
-    const int avail_va = std::max(0, pool.total_pages() - pool.used_pages());
-    const int init_soft = std::min(hard_need_free + desired_reserve, avail_va);
-    if (pool.free_mapped_pages() >= init_soft && pool.free_mapped_pages() >= hard_need_free) {
-        return true;
-    }
-
-    while (pool.free_mapped_pages() < hard_need_free) {
-        const int va_free = std::max(0, pool.total_pages() - pool.used_pages());
-        const int soft_need = std::min(hard_need_free + desired_reserve, va_free);
-        bool grew = false;
-        if (!try_grow_once(soft_need, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
-            if (!try_grow_once(soft_need, 0, grew)) return false;
-        }
-        if (!grew && hard_need_free < soft_need) {
-            if (!try_grow_once(hard_need_free, 0, grew)) return false;
-        }
-        if (grew) continue;
-
-        if (!allow_evict) return false;
-        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep_slot);
-        if (victim < 0) return false;
-        if (!evict_parked_slot_lockstep_locked(engine, victim)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
-        }
-    }
-
-    // Opportunistically top up the small fork/tail reserve + warm headroom if unmapped VA remains.
-    const int va_free_after = std::max(0, pool.total_pages() - pool.used_pages());
-    const int soft_after = std::min(hard_need_free + desired_reserve, va_free_after);
-    if (pool.free_mapped_pages() < soft_after) {
-        bool grew = false;
-        if (!try_grow_once(soft_after, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
-            if (!try_grow_once(soft_after, 0, grew)) return false;
-        }
-    }
-    return true;
+    const auto r = ds41::kv_vmm::ensure_free_pages(
+        ops, engine->kv_vmm_grow_pace, hard_need_free, std::max(0, extra_reserve), pool.vmm_config().headroom_slabs);
+    if (fatal_out) *fatal_out = r == ds41::kv_vmm::Ensure::kFatal;
+    return r == ds41::kv_vmm::Ensure::kOk;
 }
 
 // False: the next kv_vmm_shrink_tick_locked would only read the clock.
@@ -2445,8 +2468,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink without inserting frequent
-    // TCP barriers into active decode.
+    // so a worker experiencing memory pressure triggers emergency shrink. The active probe stays off
+    // TCP: over Wi-Fi a lost packet would stall the decode step.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2456,7 +2479,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = kKvVmmOpProbe;
+        pcmd.op = idle ? kKvVmmOpProbe : kKvVmmOpProbeRing;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;

@@ -34,14 +34,14 @@ namespace ds41::runtime {
 
 inline constexpr int kDecodeGraphMaxM = kMaxVerifyRows;
 
-// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
+// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (26 entries):
 //   - Single-user / small batches: 1..8
 //   - Multi-user C2..C16 (`M = 9..64`): 11 buckets `{12,16,20,24,28,32,36,40,48,56,64}`
-//     (Pass 20C added M=36 to eliminate the 32->40 forced +7-row snap-up jump at C16!
-//      11 x 3 Engram-split segments = 33 entries, comfortably inside 192-entry LRU -> 1st-hit capture!)
-//   - Wide decode tail through 192
-inline constexpr std::array<int, 24> kCanonicalDecodeBuckets = {
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
+//   - High-M C8+ wide decode tail (`M = 72..192`): `{72,80,96,112,128,160,192}`
+//     (buckets 72 and 112 eliminate +16/+32 snap-up jumps at C8 K=8..13;
+//      26 x 3 Engram-split segments = 78 entries, comfortably inside 256-entry LRU!)
+inline constexpr std::array<int, 26> kCanonicalDecodeBuckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192
 };
 
 inline constexpr bool is_canonical_decode_bucket(int M) noexcept {
@@ -434,6 +434,7 @@ struct DsparkFullGraphKey {
     int32_t  blk             = 0;
     uint8_t  use_int8        = 0;
     uint8_t  use_int4        = 0;
+    uint8_t  use_vocab_prune = 0; // DS41_DSPARK_VOCAB_PRUNE (0=off, 1=pruned cyclic-sharded head; dyn_used excluded -> 0 recapture)
     uint8_t  use_svd         = 0; // Pass 15S: 1 iff L2-resident Rank-256 INT8 SVD drafter head active
     uint16_t svd_rescore_k   = 0; // Pass 15S: exact Top-K rescore count (0, 64, 128, 256, 512)
     uint8_t  save_logits     = 0;
@@ -459,6 +460,7 @@ struct DsparkFullGraphKey {
                blk == o.blk &&
                use_int8 == o.use_int8 &&
                use_int4 == o.use_int4 &&
+               use_vocab_prune == o.use_vocab_prune &&
                use_svd == o.use_svd &&
                svd_rescore_k == o.svd_rescore_k &&
                save_logits == o.save_logits &&
@@ -504,7 +506,8 @@ struct DsparkFullGraphKeyHash {
         mix((static_cast<uint64_t>(k.use_gumbel_top8)     << 0) |
             (static_cast<uint64_t>(k.p17f_fast)           << 8) |
             (static_cast<uint64_t>(k.p20a_flags)          << 16) |
-            (static_cast<uint64_t>(k.prologue_shard_main) << 24));
+            (static_cast<uint64_t>(k.prologue_shard_main) << 24) |
+            (static_cast<uint64_t>(k.use_vocab_prune)     << 32));
         mix(k.gcouple_bits);
         mix((static_cast<uint64_t>(k.base_scale_bits) << 32) |
             static_cast<uint64_t>(k.mk_scale_bits));
@@ -857,6 +860,29 @@ struct DecodeGraphCacheStats {
     bool     disabled_on_err  = false;
 };
 
+// Aldrise PR #14 memory-pressure eviction policy for CUDA decode/draft graph caches.
+// Default floor: 5120 MiB (MIN_FREE_MIB + 1024 MiB); 0 disables pressure eviction.
+inline constexpr uint64_t kDefaultGraphFreeFloorMiB = 5120ULL;
+inline constexpr size_t   kDefaultGraphMinKeep      = 32u;
+
+inline uint64_t env_graph_free_floor_mib() noexcept {
+    const char* v = std::getenv("DS41_GRAPH_FREE_FLOOR_MIB");
+    if (!v || v[0] == '\0') return kDefaultGraphFreeFloorMiB;
+    char* endp = nullptr;
+    const long long parsed = std::strtoll(v, &endp, 10);
+    if (!endp || endp == v || *endp != '\0' || parsed <= 0) return 0ULL;
+    return static_cast<uint64_t>(parsed);
+}
+
+inline size_t env_graph_min_keep() noexcept {
+    const char* v = std::getenv("DS41_GRAPH_MIN_KEEP");
+    if (!v || v[0] == '\0') return kDefaultGraphMinKeep;
+    char* endp = nullptr;
+    const long long parsed = std::strtoll(v, &endp, 10);
+    if (!endp || endp == v || *endp != '\0' || parsed < 1) return 1u;
+    return static_cast<size_t>(parsed);
+}
+
 // Generic cache templated on `ExecHandle` and `DestroyFn` so CUDA uses `cudaGraphExec_t`
 // and host tests use mock handles with exact leak/destructor verification.
 enum class DecodeAdmission { Canonical, Speculative };
@@ -866,7 +892,7 @@ public:
     // Pass 17H.4: 192 default capacity (64 split shapes x 3 Engram-split segments)
     // and >= 3 warmup hits for non-canonical drain shapes so transient drain shapes
     // never capture or pollute LRU!
-    static constexpr size_t   kDefaultMaxEntries        = 192u;
+    static constexpr size_t   kDefaultMaxEntries        = 256u;
     static constexpr uint32_t kNonCanonicalWarmupHits   = 3u;
     static constexpr uint64_t kMaxConsecutiveFailures   = 2u;
 
@@ -890,6 +916,17 @@ public:
     bool strict_buckets() const noexcept { return strict_buckets_; }
     uint64_t generation() const noexcept { return generation_; }
     bool is_disabled_by_error() const noexcept { return disabled_on_err_; }
+    size_t size() const noexcept { return entries_.size(); }
+
+    // Evicts up to `max_evict` LRU entries (non-canonical first) while retaining at least `min_keep`.
+    size_t evict_under_pressure(size_t max_evict, size_t min_keep = kDefaultGraphMinKeep) noexcept {
+        size_t evicted = 0u;
+        while (evicted < max_evict && entries_.size() > min_keep) {
+            evict_one();
+            ++evicted;
+        }
+        return evicted;
+    }
 
     // Lookup existing instantiated graph; returns true and populates `out_exec` on hit.
     bool find(const DecodeGraphKey& key, ExecHandle& out_exec) noexcept {
@@ -1146,6 +1183,15 @@ public:
     uint64_t hits() const noexcept { return hits_; }
     uint64_t captures() const noexcept { return captures_; }
     uint64_t evictions() const noexcept { return evictions_; }
+
+    size_t evict_under_pressure(size_t max_evict, size_t min_keep = kDefaultGraphMinKeep) noexcept {
+        size_t evicted = 0u;
+        while (evicted < max_evict && entries_.size() > min_keep) {
+            evict_one();
+            ++evicted;
+        }
+        return evicted;
+    }
 
 private:
     struct Entry {

@@ -73,6 +73,21 @@ struct ds41_engine_t {
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
     std::deque<MockPrefixEntry> parked;
     ds41_prefix_stats_t prefix_stats{};
+    struct CompletedPrefixEntry {
+        uint64_t request_id = 0ULL;
+        ds41_prefix_info_t info{};
+        bool valid = false;
+    };
+    static constexpr size_t kCompletedPrefixRingSize = 64u;
+    CompletedPrefixEntry completed_prefix_ring[kCompletedPrefixRingSize]{};
+    size_t completed_prefix_ring_head = 0u;
+    void record_completed_prefix_locked(uint64_t req_id, const ds41_prefix_info_t& info) noexcept {
+        auto& slot = completed_prefix_ring[completed_prefix_ring_head % kCompletedPrefixRingSize];
+        completed_prefix_ring_head++;
+        slot.request_id = req_id;
+        slot.info = info;
+        slot.valid = true;
+    }
     // DS41_VISION_ASYNC: the scheduler of the real engine on an encoder that only counts units.
     bool vision_async_enabled = false;
     int vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
@@ -866,7 +881,13 @@ ds41_status_t ds41_engine_step_early(
         if (done) finished_ids.push_back(al.request_id);
     }
 
-    for (uint64_t id : finished_ids) engine->reqs.erase(id);
+    for (uint64_t id : finished_ids) {
+        auto it = engine->reqs.find(id);
+        if (it != engine->reqs.end()) {
+            engine->record_completed_prefix_locked(id, it->second.prefix);
+            engine->reqs.erase(it);
+        }
+    }
     engine->metrics.steps_total++;
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     uint32_t kv_sum = 0;
@@ -906,7 +927,18 @@ ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t requ
     if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
     auto it = engine->reqs.find(request_id);
-    if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+    if (it == engine->reqs.end()) {
+        const size_t n = ds41_engine_t::kCompletedPrefixRingSize;
+        const size_t head = engine->completed_prefix_ring_head;
+        for (size_t off = 1u; off <= n; ++off) {
+            const auto& entry = engine->completed_prefix_ring[(head + n - off) % n];
+            if (entry.valid && entry.request_id == request_id) {
+                *out_info = entry.info;
+                return DS41_OK;
+            }
+        }
+        return DS41_ERR_NOT_FOUND;
+    }
     *out_info = it->second.prefix;
     return DS41_OK;
 }

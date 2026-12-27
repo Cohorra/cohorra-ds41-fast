@@ -178,6 +178,129 @@ public:
         }
     }
 
+    // Strictly read-only deterministic forced-chain extraction.
+    // Starting from the request's committed grammar state (never mutating it), walks up to
+    // `max_k` lookahead positions and records every consecutive position whose DFA bitmask
+    // permits exactly one token (`|Allowed| == 1 => P_target(f_j | mask_j) == 1.0` identically
+    // at both T=0 and T>0 -> 100% lossless, 0-ULP, TVD=0!).
+    int extract_forced_chain(
+        int32_t* out_toks,
+        int max_k,
+        int32_t vocab_size = ds41::kVocabSize
+    ) const noexcept {
+        if (!active() || !out_toks || max_k <= 0 || vocab_size <= 0) return 0;
+        const uint32_t words = vocab_words(vocab_size);
+        if (words == 0u) return 0;
+        try {
+            std::vector<uint32_t> scratch_masks(
+                static_cast<size_t>(max_k + 1) * static_cast<size_t>(words), 0u);
+            std::vector<uint8_t> scratch_active(static_cast<size_t>(max_k + 1), 0u);
+            int count = 0;
+            for (int j = 0; j < max_k; ++j) {
+                if (!build_verify_masks(
+                        count > 0 ? out_toks : nullptr,
+                        static_cast<size_t>(count),
+                        words,
+                        scratch_masks.data(),
+                        scratch_active.data())) {
+                    break;
+                }
+                if (scratch_active[static_cast<size_t>(j)] == 0u) break;
+                const uint32_t* row_j = scratch_masks.data() + static_cast<size_t>(j) * static_cast<size_t>(words);
+                const int32_t forced = find_single_forced_token(row_j, vocab_size);
+                if (forced < 0) break;
+                out_toks[count++] = forced;
+            }
+            return count;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    // Strictly read-only post-DSpark grammar snap, illegal-token
+    // truncation, and trailing forced-chain fast-forward (`0-ULP`, `TVD=0`).
+    //   - Walks `j = 0 .. k_in - 1` against exact per-row grammar bitmasks:
+    //     * If row `j` has a unique forced token `f_j >= 0` and `draft_toks[j] != f_j`,
+    //       overwrites `draft_toks[j] = f_j` and extends any immediately consecutive forced
+    //       tokens up to `max_k` (replacing stale downstream drafts conditioned on the wrong token).
+    //     * If row `j` marks `draft_toks[j]` illegal (`P_target == 0`), truncates at `j` so zero
+    //       verify rows are wasted on guaranteed rejections.
+    //   - If all `0 .. k_in - 1` are legal and unchanged, greedily appends any trailing forced
+    //     tokens at `k_in .. max_k - 1`.
+    // Returns the updated draft length in `[0 .. max_k]`.
+    int snap_and_extend_draft_chain(
+        int32_t* draft_toks,
+        int k_in,
+        int max_k,
+        int32_t vocab_size = ds41::kVocabSize
+    ) const noexcept {
+        if (!active() || !draft_toks || max_k <= 0 || vocab_size <= 0) return std::max(0, std::min(k_in, max_k));
+        const int k_cur = std::max(0, std::min(k_in, max_k));
+        const uint32_t words = vocab_words(vocab_size);
+        if (words == 0u) return k_cur;
+        try {
+            std::vector<uint32_t> scratch_masks(
+                static_cast<size_t>(max_k + 1) * static_cast<size_t>(words), 0u);
+            std::vector<uint8_t> scratch_active(static_cast<size_t>(max_k + 1), 0u);
+            if (!build_verify_masks(
+                    k_cur > 0 ? draft_toks : nullptr,
+                    static_cast<size_t>(k_cur),
+                    words,
+                    scratch_masks.data(),
+                    scratch_active.data())) {
+                return k_cur;
+            }
+            int out_len = k_cur;
+            bool snapped = false;
+            for (int j = 0; j < k_cur; ++j) {
+                if (scratch_active[static_cast<size_t>(j)] == 0u) continue;
+                const uint32_t* row_j = scratch_masks.data() + static_cast<size_t>(j) * static_cast<size_t>(words);
+                const int32_t forced = find_single_forced_token(row_j, vocab_size);
+                if (forced >= 0) {
+                    if (draft_toks[j] != forced) {
+                        draft_toks[j] = forced;
+                        out_len = j + 1;
+                        snapped = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (!bit_allowed(row_j, words, draft_toks[j])) {
+                    return j;
+                }
+            }
+            // Append consecutive forced tokens from `out_len` up to `max_k`.
+            if (!snapped && out_len < max_k && scratch_active[static_cast<size_t>(out_len)] != 0u) {
+                const uint32_t* row_end = scratch_masks.data() + static_cast<size_t>(out_len) * static_cast<size_t>(words);
+                const int32_t f = find_single_forced_token(row_end, vocab_size);
+                if (f >= 0) {
+                    draft_toks[out_len++] = f;
+                    snapped = true; // enter continuation loop below
+                }
+            }
+            if (snapped) {
+                while (out_len < max_k) {
+                    if (!build_verify_masks(
+                            draft_toks,
+                            static_cast<size_t>(out_len),
+                            words,
+                            scratch_masks.data(),
+                            scratch_active.data())) {
+                        break;
+                    }
+                    if (scratch_active[static_cast<size_t>(out_len)] == 0u) break;
+                    const uint32_t* row_n = scratch_masks.data() + static_cast<size_t>(out_len) * static_cast<size_t>(words);
+                    const int32_t f = find_single_forced_token(row_n, vocab_size);
+                    if (f < 0) break;
+                    draft_toks[out_len++] = f;
+                }
+            }
+            return out_len;
+        } catch (...) {
+            return k_cur;
+        }
+    }
+
 private:
     ds41_grammar_hooks_t hooks_{};
 };

@@ -358,8 +358,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             // 3. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
             //    When `prune_mtp2`, queries are `M_cur = B * cur_blk` while `draft_kv` retains ALL `blk` slots!
             const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
-            const int h_warps_cur = (M_cur <= 8) ? 1 : ((M_cur <= 16) ? 2 : 4);
-            rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur), dim3(32, h_warps_cur), 0, stream_>>>(
+            launch_dspark_bidir_attn(
                 d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
                 d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
                 d_kv_win_cur_, lw.attn_sink.data, lw.attn_sink.dtype,

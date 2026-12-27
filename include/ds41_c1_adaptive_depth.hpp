@@ -67,6 +67,7 @@ struct C1AdaptConfig {
     bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
     int  pld_min_tokens = kDefaultMinToks;  // DS41_C1_PLD_MIN_TOKENS (default 3, [1..8])
+    int  pld_max_k      = 0;     // DS41_C1_PLD_MAX_K (8 with two ranks, else 0 = depth of the drafter), see long_copy_target()
     bool spec_stats     = false; // DS41_C1_SPEC_STATS (default 0)
 
     static bool parse_default_on_val(const char* v) noexcept {
@@ -100,10 +101,11 @@ struct C1AdaptConfig {
         adapt_max_k    = std::clamp(adapt_max_k, kMinAdaptK, kHardMaxK);
         pld_min_match  = std::clamp(pld_min_match, static_cast<int>(pld::PromptLookup::kGram),
                                     pld::PromptLookup::kMaxBackward);
-        pld_min_tokens = std::clamp(pld_min_tokens, 1, pld::PldResult::kMaxDraft);
+        pld_min_tokens = std::clamp(pld_min_tokens, 1, kHardMaxK);
+        pld_max_k      = pld_max_k <= 0 ? 0 : std::clamp(pld_max_k, kMinAdaptK, kHardMaxK);
     }
 
-    static C1AdaptConfig from_env() noexcept {
+    static C1AdaptConfig from_env(int world_size = 4) noexcept {
         C1AdaptConfig cfg{};
         cfg.adapt_depth    = parse_default_on("DS41_C1_ADAPT_DEPTH");
         cfg.adapt_max_k    = parse_int_clamped("DS41_C1_ADAPT_MAX_K", kDefaultMaxK, kMinAdaptK, kHardMaxK);
@@ -113,7 +115,8 @@ struct C1AdaptConfig {
                                                static_cast<int>(pld::PromptLookup::kGram),
                                                pld::PromptLookup::kMaxBackward);
         cfg.pld_min_tokens = parse_int_clamped("DS41_C1_PLD_MIN_TOKENS", kDefaultMinToks,
-                                               1, pld::PldResult::kMaxDraft);
+                                               1, kHardMaxK);
+        cfg.pld_max_k      = parse_int_clamped("DS41_C1_PLD_MAX_K", world_size == 2 ? kHardMaxK : 0, 0, kHardMaxK);
         cfg.spec_stats     = parse_opt_in("DS41_C1_SPEC_STATS");
         cfg.canonicalize();
         return cfg;
@@ -140,6 +143,7 @@ struct C1AdaptConfig {
         mix(static_cast<uint64_t>(c.adapt_max_k));
         mix(static_cast<uint64_t>(c.pld_min_match));
         mix(static_cast<uint64_t>(c.pld_min_tokens));
+        if (c.pld_max_k > 0) mix(static_cast<uint64_t>(c.pld_max_k));
         return h ? h : 0x4331414450543031ULL;
     }
 };
@@ -192,7 +196,7 @@ inline bool is_pld_sampler_eligible(
 // Fixed-size, zero-allocation per-request right-censored Kaplan-Meier survival window.
 struct CensoredSurvivalWindow {
     static constexpr int kCap      = 16;
-    static constexpr int kMaxDepth = 8;
+    static constexpr int kMaxDepth = 15;
 
     uint8_t proposed[kCap]{};
     uint8_t accepted[kCap]{};
@@ -299,6 +303,7 @@ struct C1AdaptiveDepthState {
     int      escalation_cooldown   = 0;
     int      consec_pld_low_accept = 0;
     int      pld_cooldown          = 0;
+    bool     last_pld_full         = false; // every token of the last copy held
     bool     m9_tested             = false;
     double   neural_rate_ema       = 0.0; // deterministic modeled tok/ms
     uint64_t neural_steps          = 0u;
@@ -317,6 +322,7 @@ struct C1AdaptiveDepthState {
         escalation_cooldown   = 0;
         consec_pld_low_accept = 0;
         pld_cooldown          = 0;
+        last_pld_full         = false;
         m9_tested             = false;
         neural_rate_ema       = 0.0;
         neural_steps          = 0u;
@@ -380,6 +386,16 @@ struct C1AdaptiveDepthState {
         return std::clamp(k, 0, max_allowed);
     }
 
+    // How many tokens a copy may have. It follows the depth of the drafter, which grows only on neural steps, so a
+    // file that is copied from start to end would stay at five. DS41_C1_PLD_MAX_K lets a long repeat go deeper as long
+    // as every token of the last copy held.
+    int long_copy_target(const pld::PldResult& cand, int neural_k, const C1AdaptConfig& cfg) const noexcept {
+        if (cfg.pld_max_k <= neural_k || !last_pld_full || static_cast<int>(cand.match_len) < kStrongMatchBypass) {
+            return neural_k;
+        }
+        return std::clamp(static_cast<int>(cand.count), neural_k, cfg.pld_max_k);
+    }
+
     // §4.3: Choose between PLD and Neural drafting using frozen cost tables and
     // request-local survival history.
     PldSelection select_pld_draft(
@@ -394,8 +410,8 @@ struct C1AdaptiveDepthState {
         const int min_match = std::clamp(cfg.pld_min_match,
                                          static_cast<int>(pld::PromptLookup::kGram),
                                          pld::PromptLookup::kMaxBackward);
-        const int min_tokens = std::clamp(cfg.pld_min_tokens, 1, pld::PldResult::kMaxDraft);
-        const int k_target = std::clamp(target_neural_k, 1, pld::PldResult::kMaxDraft);
+        const int min_tokens = std::clamp(cfg.pld_min_tokens, 1, C1AdaptConfig::kHardMaxK);
+        const int k_target = std::clamp(target_neural_k, 1, C1AdaptConfig::kHardMaxK);
 
         if (cand.count == 0u || static_cast<int>(cand.match_len) < min_match) {
             sel.kind = PldDecisionKind::Miss;
@@ -565,6 +581,7 @@ struct C1AdaptiveDepthState {
             pld_surv.observe(proposed, accepted);
         }
         ++pld_steps;
+        last_pld_full = proposed > 0 && accepted >= proposed;
         if (accepted < 2) {
             ++consec_pld_low_accept;
             if (consec_pld_low_accept >= 2) {
@@ -662,9 +679,12 @@ struct C1SpecStats {
     uint64_t neural_steps        = 0u;
     uint64_t pld_steps           = 0u;
     uint64_t legacy_copy_steps   = 0u;
-    uint64_t verify_m_hist[10]{};  // index 1..9 for M=1..9, index 0 for M>9 or M<1
+    uint64_t verify_m_hist[17]{};  // index 1..16 for M=1..16, index 0 for M>16 or M<1
     uint64_t neural_k_hist[9]{};   // index 0..8
-    uint64_t pld_k_hist[9]{};      // index 0..8
+    uint64_t pld_k_hist[16]{};     // index 0..15
+    uint64_t wide_tail_steps     = 0u;
+    uint64_t wide_tail_drafted   = 0u;
+    uint64_t wide_tail_accepted  = 0u;
     uint64_t neural_drafted      = 0u;
     uint64_t neural_accepted     = 0u;
     uint64_t pld_drafted         = 0u;
@@ -705,25 +725,34 @@ struct C1SpecStats {
         int k_verified,
         int accepted,
         int total_m,
-        bool k8_linear
+        bool k8_linear,
+        int wide_tail_k = 0,
+        int wide_tail_acc = 0
     ) noexcept {
         ++steps_total;
-        const int m_bin = (total_m >= 1 && total_m <= 9) ? total_m : 0;
+        const int m_bin = (total_m >= 1 && total_m <= 16) ? total_m : 0;
         ++verify_m_hist[m_bin];
-        const int k_bin = std::clamp(k_verified, 0, 8);
         if (k8_linear) ++k8_linear_selected;
         if (src == DraftSource::PLD) {
+            const int pld_k_bin = std::clamp(k_verified, 0, 15);
             ++pld_steps;
-            ++pld_k_hist[k_bin];
+            ++pld_k_hist[pld_k_bin];
             pld_drafted  += static_cast<uint64_t>(std::max(0, k_verified));
             pld_accepted += static_cast<uint64_t>(std::max(0, accepted));
         } else if (src == DraftSource::LegacyCopy) {
             ++legacy_copy_steps;
         } else {
+            const int n_k = (wide_tail_k > 0) ? (k_verified - wide_tail_k) : k_verified;
+            const int k_bin = std::clamp(n_k, 0, 8);
             ++neural_steps;
             ++neural_k_hist[k_bin];
             neural_drafted  += static_cast<uint64_t>(std::max(0, k_verified));
             neural_accepted += static_cast<uint64_t>(std::max(0, accepted));
+            if (wide_tail_k > 0) {
+                ++wide_tail_steps;
+                wide_tail_drafted  += static_cast<uint64_t>(wide_tail_k);
+                wide_tail_accepted += static_cast<uint64_t>(std::clamp(wide_tail_acc, 0, wide_tail_k));
+            }
         }
     }
 
@@ -733,9 +762,12 @@ struct C1SpecStats {
             : 0.0;
         std::fprintf(stderr,
             "[ds41_c1_spec_stats] rank=0 tag=%s steps=%llu neural=%llu pld=%llu legacy_copy=%llu "
-            "M=[1:%llu,2:%llu,3:%llu,4:%llu,5:%llu,6:%llu,7:%llu,8:%llu,9:%llu,o:%llu] "
+            "M=[1:%llu,2:%llu,3:%llu,4:%llu,5:%llu,6:%llu,7:%llu,8:%llu,9:%llu,"
+            "10:%llu,11:%llu,12:%llu,13:%llu,14:%llu,15:%llu,16:%llu,o:%llu] "
             "neural_K=[0:%llu,1:%llu,2:%llu,3:%llu,4:%llu,5:%llu,6:%llu,7:%llu,8:%llu] "
-            "neural_acc=%llu/%llu pld_acc=%llu/%llu "
+            "pld_K=[0:%llu,1:%llu,2:%llu,3:%llu,4:%llu,5:%llu,6:%llu,7:%llu,8:%llu,"
+            "9:%llu,10:%llu,11:%llu,12:%llu,13:%llu,14:%llu,15:%llu] "
+            "neural_acc=%llu/%llu pld_acc=%llu/%llu wide_tail=[steps=%llu,acc=%llu/%llu] "
             "pld_sel=[full=%llu,part=%llu,part_rej=%llu,full_rej=%llu,weak=%llu,miss=%llu,cool=%llu,bypass=%llu] "
             "pld_us=[n=%llu,avg=%.2f,max=%.2f] k8=[lin=%llu,pipe_bypass=%llu]\n",
             tag ? tag : "summary",
@@ -752,6 +784,13 @@ struct C1SpecStats {
             static_cast<unsigned long long>(verify_m_hist[7]),
             static_cast<unsigned long long>(verify_m_hist[8]),
             static_cast<unsigned long long>(verify_m_hist[9]),
+            static_cast<unsigned long long>(verify_m_hist[10]),
+            static_cast<unsigned long long>(verify_m_hist[11]),
+            static_cast<unsigned long long>(verify_m_hist[12]),
+            static_cast<unsigned long long>(verify_m_hist[13]),
+            static_cast<unsigned long long>(verify_m_hist[14]),
+            static_cast<unsigned long long>(verify_m_hist[15]),
+            static_cast<unsigned long long>(verify_m_hist[16]),
             static_cast<unsigned long long>(verify_m_hist[0]),
             static_cast<unsigned long long>(neural_k_hist[0]),
             static_cast<unsigned long long>(neural_k_hist[1]),
@@ -762,10 +801,29 @@ struct C1SpecStats {
             static_cast<unsigned long long>(neural_k_hist[6]),
             static_cast<unsigned long long>(neural_k_hist[7]),
             static_cast<unsigned long long>(neural_k_hist[8]),
+            static_cast<unsigned long long>(pld_k_hist[0]),
+            static_cast<unsigned long long>(pld_k_hist[1]),
+            static_cast<unsigned long long>(pld_k_hist[2]),
+            static_cast<unsigned long long>(pld_k_hist[3]),
+            static_cast<unsigned long long>(pld_k_hist[4]),
+            static_cast<unsigned long long>(pld_k_hist[5]),
+            static_cast<unsigned long long>(pld_k_hist[6]),
+            static_cast<unsigned long long>(pld_k_hist[7]),
+            static_cast<unsigned long long>(pld_k_hist[8]),
+            static_cast<unsigned long long>(pld_k_hist[9]),
+            static_cast<unsigned long long>(pld_k_hist[10]),
+            static_cast<unsigned long long>(pld_k_hist[11]),
+            static_cast<unsigned long long>(pld_k_hist[12]),
+            static_cast<unsigned long long>(pld_k_hist[13]),
+            static_cast<unsigned long long>(pld_k_hist[14]),
+            static_cast<unsigned long long>(pld_k_hist[15]),
             static_cast<unsigned long long>(neural_accepted),
             static_cast<unsigned long long>(neural_drafted),
             static_cast<unsigned long long>(pld_accepted),
             static_cast<unsigned long long>(pld_drafted),
+            static_cast<unsigned long long>(wide_tail_steps),
+            static_cast<unsigned long long>(wide_tail_accepted),
+            static_cast<unsigned long long>(wide_tail_drafted),
             static_cast<unsigned long long>(pld_full_hits),
             static_cast<unsigned long long>(pld_partial_hits),
             static_cast<unsigned long long>(pld_partial_reject),

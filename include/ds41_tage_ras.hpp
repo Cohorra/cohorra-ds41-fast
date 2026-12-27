@@ -1659,6 +1659,7 @@ public:
     void on_tokens_committed(int32_t slot_id, const int32_t* tokens, size_t n) noexcept {
         if (!cfg_.enabled || !tokens || n == 0u || slot_id < 0 || slot_id >= kMaxSlots) return;
         SlotState& st = slots_[static_cast<size_t>(slot_id)];
+        const bool has_vocab = vocab_.initialized_;
 
         for (size_t i = 0; i < n; ++i) {
             const int32_t actual = tokens[i];
@@ -1676,8 +1677,10 @@ public:
             ++st.total_len;
             if (st.valid_len < static_cast<uint32_t>(kSlotRingCap)) ++st.valid_len;
 
-            // 3. Update per-slot StructuralRas (with exact undo logging).
-            st.ras.on_token(actual, pos, vocab_);
+            // 3. Update per-slot StructuralRas only when vocabulary syntax metadata is initialized.
+            if (has_vocab) {
+                st.ras.on_token(actual, pos, vocab_);
+            }
 
             // 4. Amortized zero-spike periodic usefulness aging.
             ++stats_.tokens_committed;
@@ -1699,7 +1702,9 @@ public:
         st.total_len -= n_rewind;
         st.valid_len = (n_rewind >= st.valid_len) ? 0u : (st.valid_len - n_rewind);
         recompute_slot_hashes(st);
-        st.ras.rollback_to(st.total_len);
+        if (vocab_.initialized_) {
+            st.ras.rollback_to(st.total_len);
+        }
     }
 
     // Explicit full-table graceful usefulness aging (`u >>= 1`) for session boundaries or tests.
@@ -1769,6 +1774,9 @@ public:
         }
         uint64_t hashes[kNumTables];
         for (int32_t t = 0; t < kNumTables; ++t) hashes[t] = st.hashes[static_cast<size_t>(t)];
+        if (!vocab_.initialized_) {
+            return rollout_internal(win, keep, hashes, nullptr, st.total_len, steps);
+        }
         RasEvalSnapshot ras_snap = st.ras.snapshot(vocab_);
         return rollout_internal(win, keep, hashes, &ras_snap, st.total_len, steps);
     }
@@ -1814,7 +1822,11 @@ public:
 
         uint64_t hashes[kNumTables];
         for (int32_t t = 0; t < kNumTables; ++t) hashes[t] = st.hashes[static_cast<size_t>(t)];
-        RasEvalSnapshot ras_snap = st.ras.snapshot(vocab_);
+        const bool has_vocab = vocab_.initialized_;
+        RasEvalSnapshot ras_snap;
+        if (has_vocab) {
+            ras_snap = st.ras.snapshot(vocab_);
+        }
 
         uint32_t sim_pos = st.total_len;
         const int32_t d_take = (dspark_tokens && dspark_len > 0) ? std::min(dspark_len, 16) : 0;
@@ -1825,7 +1837,10 @@ public:
             if (cur_len < sizeof(win) / sizeof(win[0])) {
                 win[cur_len++] = dt;
             }
-            ras_snap.step_ephemeral(dt, sim_pos++, vocab_);
+            if (has_vocab) {
+                ras_snap.step_ephemeral(dt, sim_pos, vocab_);
+            }
+            ++sim_pos;
         }
 
         // Shift tail to last kMaxHistoryLen tokens before rollout
@@ -1835,7 +1850,8 @@ public:
             tail[i] = win[cur_len - tkeep + i];
         }
         const int32_t steps = std::min(max_extra, kMaxDraftSteps);
-        const PredictChainResult ch = rollout_internal(tail, tkeep, hashes, &ras_snap, sim_pos, steps);
+        const PredictChainResult ch = rollout_internal(
+            tail, tkeep, hashes, has_vocab ? &ras_snap : nullptr, sim_pos, steps);
 
         // Keep only high-confidence prefix suitable for PointMass post-DSpark chaining
         const bool is_stochastic = std::isfinite(temperature) && (temperature > 0.0f);
@@ -1884,7 +1900,11 @@ public:
         }
         uint64_t hashes[kNumTables];
         for (int32_t t = 0; t < kNumTables; ++t) hashes[t] = st.hashes[static_cast<size_t>(t)];
-        RasEvalSnapshot ras_snap = st.ras.snapshot(vocab_);
+        const bool has_vocab = vocab_.initialized_;
+        RasEvalSnapshot ras_snap;
+        if (has_vocab) {
+            ras_snap = st.ras.snapshot(vocab_);
+        }
         uint32_t sim_pos = st.total_len;
 
         const bool is_stoch = std::isfinite(temperature) && (temperature > 0.0f);
@@ -1898,7 +1918,7 @@ public:
             int32_t ras_tok = -1;
             float ras_conf = 0.0f;
             bool ras_explicit = false;
-            const bool has_ras = ras_snap.query_next(vocab_, ras_tok, ras_conf, ras_explicit);
+            const bool has_ras = has_vocab ? ras_snap.query_next(vocab_, ras_tok, ras_conf, ras_explicit) : false;
 
             int32_t cand_tok = -1;
             double alpha = 0.0;
@@ -1981,7 +2001,10 @@ public:
                 if (cur_len < sizeof(win) / sizeof(win[0])) {
                     win[cur_len++] = dspark_tokens[j];
                 }
-                ras_snap.step_ephemeral(dspark_tokens[j], sim_pos++, vocab_);
+                if (has_vocab) {
+                    ras_snap.step_ephemeral(dspark_tokens[j], sim_pos, vocab_);
+                }
+                ++sim_pos;
             } else {
                 break;
             }
@@ -1999,7 +2022,7 @@ private:
     }
 
     inline uint64_t symbol_hash_for_table(int32_t t, int32_t tok) const noexcept {
-        const uint32_t sym = (t < kExactTables)
+        const uint32_t sym = (t < kExactTables || !vocab_.initialized_)
             ? static_cast<uint32_t>(tok)
             : vocab_.path_symbol(tok);
         return hash_symbol_u64(sym);

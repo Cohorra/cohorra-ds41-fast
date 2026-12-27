@@ -2,6 +2,14 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/32_dspark_draft.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+// The ranks work in step, so a rank without a graph slows all of them down. Its text stays the same.
+static void log_draft_capture_failure(int rank, const char* what, int B, const std::string& err) {
+    static int lines = 0;
+    if (++lines > 16) return;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: no CUDA graph of the %s for %d requests (%s), launched kernel by kernel: slower on every rank\n",
+                 rank, what, B, err.empty() ? "the capture failed" : err.c_str());
+}
+
 void Ds41Tp4Runtime::unpack_top8_draft(const gumbel_top8::DsparkTop8Out* h_top8_out, int B, int K,
                                         int32_t* out_draft_tokens, float* out_conf) {
     last_draft_top8_valid_ = true;
@@ -318,9 +326,67 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         std::fill(out_conf, out_conf + static_cast<size_t>(B) * K, -1.0f);
     }
 
+    const int B_chunk = std::max(1, logits_buf_rows_ / n_base);
+    const bool res16_noop_pre = (weights_->world_size() > 1)
+        ? res16_adapter_.is_global_identity_noop()
+        : res16_adapter_.is_identity_noop();
+    const bool res16_any_pre = (!use_causal_refiner) && res16_adapter_.valid() && !res16_noop_pre;
+    const bool hfd_any_pre =
+        (!use_causal_refiner) && hfd_enabled() &&
+        (!p25b_hfd_gate_active_ || p25b_hfd_any_allowed_) &&
+        !c1_pipe::bypass_hfd(pipe != nullptr, B, save_draft_logits, gumbel_top8_active());
+    const bool p25b_sp_pre =
+        (!use_causal_refiner) && p25b_sp_active_ &&
+        (d_p25b_sp_tbls_ != nullptr) && (B <= p25b_slots_cap_);
+    const bool p19c_any_pre =
+        (!use_causal_refiner) && (!gumbel_top8_active()) &&
+        (p19c_5x4_active_ || p19c_qmix_all_depths_);
+    const bool dev_sc_pre =
+        (!use_causal_refiner) && proposal_scales_dynamic_ && (d_proposal_scales_ != nullptr);
+    const bool use_pruned_vocab =
+        dspark_vocab_prune_ready() &&
+        has_markov &&
+        !use_causal_refiner &&
+        !b2_adapter_active() &&
+        !save_draft_logits &&
+        !capture_trace_draft_logits &&
+        use_fused_markov_argmax &&
+        !res16_any_pre && !hfd_any_pre && !p25b_sp_pre && !p19c_any_pre && !dev_sc_pre &&
+        (prune_head_src_ == hw.data) &&
+        (prune_mk_head_src_ == eff_mk_head.data) &&
+        (prune_v_loc_ <= V_local) &&
+        (prune_hidden_ == H) &&
+        (prune_d_mk_ == D_mk) &&
+        (d_prune_mk_i8_w_ != nullptr && d_prune_mk_i8_sc_ != nullptr) &&
+        !env_dspark_int4_head() &&
+        !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
+        hw.dtype == ds41::pack::DTYPE_BF16;
+
+    // Pre-graph async DynOOV flush strictly before any CUDA Graph capture/replay (0 recapture,
+    // safe under both steady-state queued C1 pipeline and non-queued calls via ev_prune_dyn_h2d_).
+    if (use_pruned_vocab) {
+        if (!flush_dspark_vocab_prune_dyn_oov(err_out)) {
+            return false;
+        }
+    }
+
+    ds41::dspark_vocab_prune::DeviceView prune_head{};
+    if (use_pruned_vocab) {
+        prune_head.w4        = d_prune_w4_;
+        prune_head.s_bf16    = d_prune_s_bf16_;
+        prune_head.mk_i8_w   = d_prune_mk_i8_w_;
+        prune_head.mk_i8_sc  = d_prune_mk_i8_sc_;
+        prune_head.to_global = d_prune_to_global_;
+        prune_head.v_static  = prune_v_static_loc_;
+        prune_head.v_loc     = prune_v_loc_;
+        prune_head.dyn_cap   = prune_dyn_cap_;
+        prune_head.hidden    = prune_hidden_;
+        prune_head.d_mk      = prune_d_mk_;
+    }
+
     auto* head_state = static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
     const CertInt8HeadView* int8_head = nullptr;
-    if (env_dspark_int8_head() && hw.dtype == ds41::pack::DTYPE_BF16 && hw.cols == H) {
+    if (!use_pruned_vocab && env_dspark_int8_head() && hw.dtype == ds41::pack::DTYPE_BF16 && hw.cols == H) {
         int8_head = active_dspark_int8_head();
         if (!int8_head && head_state && head_state->packed7.tiles &&
             head_state->packed_scale == owned_dspark_int8_head_.row_scale) {
@@ -331,6 +397,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (ensure_cert_int8_head(&cert_err)) {
                 int8_head = active_dspark_int8_head();
                 invalidate_dspark_full_graphs();
+            } else if (!dspark_int8_head_missing_) {
+                dspark_int8_head_missing_ = true; // each draft tries again, one line is enough
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: no INT8 head for the drafter (%s), it uses the BF16 head: drafts are slower on every rank\n",
+                             weights_->rank(), cert_err.c_str());
             }
         }
         if (int8_head && (int8_head->vocab_local != V_local || int8_head->hidden_size != H)) {
@@ -338,7 +408,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
 
-    const int B_chunk = std::max(1, logits_buf_rows_ / n_base);
     // Pass 23A (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;
@@ -499,6 +568,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         last_draft_sparse_valid_ = true;
     };
     const int asym_k_local = ds41::gumbel_top8::asym_rank_k_local(weights_->rank(), weights_->world_size());
+    const int eff_asym_k_local = use_pruned_vocab
+        ? ds41::dspark_vocab_prune::kSymmetricKLocal
+        : asym_k_local;
     const int hybrid_k_race = gumbel_top8_cfg_.hybrid_toprace
         ? ds41::p23b::hybrid_rank_k_race(weights_->rank(), weights_->world_size())
         : 0;
@@ -508,7 +580,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     auto* d_top8_out     = static_cast<ds41::gumbel_top8::DsparkTop8Out*>(d_dspark_top8_out_);
     auto* h_top8_out     = static_cast<ds41::gumbel_top8::DsparkTop8Out*>(h_dspark_top8_out_);
     auto* h_top12_local  = static_cast<ds41::gumbel_top8::RankTop12LseCand*>(h_dspark_step_pack_);
-    const int n_ctas = (V_local >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_local + 255) / 256);
+    const int V_eff = use_pruned_vocab ? prune_v_loc_ : V_local;
+    const int eff_n_ctas = (V_eff >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_eff + 255) / 256);
+    const int32_t* const eff_p2g = use_pruned_vocab ? d_prune_to_global_ : nullptr;
 
     // Restore once for a raw-only consumer, before any capture. Retire graphs
     // referring to the old allocation before freeing it. Behind the g16 target head both forms stay,
@@ -741,7 +815,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float*  mk_i8_sc = nullptr;
     const bool want_mk_i8 = ds41::dspark_diet_p20a::should_use_dspark_mk_int8(
         save_draft_logits, p19c_online_eff, effective_dspark_mk_int8_tristate());
-    if (use_fused_markov_argmax && want_mk_i8) {
+    if (!use_pruned_vocab && use_fused_markov_argmax && want_mk_i8) {
         if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr &&
             dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
             mk_i8_w  = d_dspark_mk_i8_w_;
@@ -755,9 +829,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
     }
+    const int8_t* const eff_mk_i8_w  = use_pruned_vocab ? d_prune_mk_i8_w_  : mk_i8_w;
+    const float*  const eff_mk_i8_sc = use_pruned_vocab ? d_prune_mk_i8_sc_ : mk_i8_sc;
     const bool use_mk_shortlist_1ag =
+        (!use_pruned_vocab) &&
         dspark_mk_shortlist_1ag_ready_ && (dspark_sl_cap_k_ >= K) &&
-        (mk_i8_w != nullptr) && (!has_conf) && (!res16_active) && (!capture_trace_draft_logits) &&
+        (eff_mk_i8_w != nullptr) && (!has_conf) && (!res16_active) && (!capture_trace_draft_logits) &&
         (!p25b_oco_scale_eff) && (!p25b_sp_eff) &&
         ds41::dspark_diet_p20a::can_use_dspark_mk_shortlist_1ag(
             true,
@@ -765,11 +842,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             (p19c_5x4_eff || p19c_qmix_eff), hfd_active,
             use_fused_markov_argmax_eff_r16, use_tp4_ring_graph,
             gcouple, B, K, D_mk, V_local);
-    const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(
-        gumbel_1ag_ready_ && mk_i8_w && mk_i8_sc && dspark_sl_cap_k_ >= K,
-        use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
-        use_causal_refiner, hfd_active || p25b_oco_scale_eff || p25b_sp_eff,
-        res16_active, gumbel_top8_cfg_.hybrid_toprace, B, K, D_mk, V_local);
+    const bool use_gumbel_1ag =
+        (!use_pruned_vocab) &&
+        ds41::gumbel_1ag::eligible(
+            gumbel_1ag_ready_ && eff_mk_i8_w && eff_mk_i8_sc && dspark_sl_cap_k_ >= K,
+            use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
+            use_causal_refiner, hfd_active || p25b_oco_scale_eff || p25b_sp_eff,
+            res16_active, gumbel_top8_cfg_.hybrid_toprace, B, K, D_mk, V_local);
     const bool mtp2_prune_active =
         will_use_p15d_body && dspark_cfg_.mtp2_demand_prune &&
         (dsp.num_layers >= 2) && (n_base > 0 && n_base < blk) &&
@@ -778,7 +857,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     dspark_x_stride_ = conf_stride_blk;
     DsparkMtp2DemandGuard mtp2_demand_guard(mtp2_prune_active ? n_base : 0);
     const uint8_t p20a_flags = static_cast<uint8_t>(
-        ((mk_i8_w != nullptr) ? 1u : 0u) |
+        ((eff_mk_i8_w != nullptr) ? 1u : 0u) |
         ((use_mk_shortlist_1ag || use_gumbel_1ag) ? 2u : 0u) |
         (p20a_dense_fp4_eff ? 4u : 0u) |
         (p20a_direct_mr_eff ? 8u : 0u) |
@@ -867,7 +946,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
         bool used_fast_head = false;
-        if (svd_head) {
+        if (use_pruned_vocab) {
+            used_fast_head = ds41::dspark_vocab_prune::cuda::launch_pruned_mxfp4_draft_head(
+                d_head_in, prune_head, d_logits_local_, rows_head, V_eff, H, stream_);
+            if (!used_fast_head) {
+                if (step_err) *step_err = "Invalid pruned MXFP4 draft head launch";
+                return false;
+            }
+        }
+        if (!used_fast_head && svd_head) {
             used_fast_head = dspark_svd::launch_dspark_svd_head(
                 d_head_in, *svd_head, dspark_svd_scratch_, d_logits_local_,
                 rows_head, V_local, H, svd_rescore_k,
@@ -1026,12 +1113,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             causal_refiner_scratch_.d_q_bf16, bc,
                             static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                             d_sample_temps_, d_part_top12,
-                            bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                            bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                             d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
-                            n_base, j_base, causal_refiner_scratch_.d_bs_scaled, nullptr, nullptr, nullptr, mk_i8_w, mk_i8_sc,
-                            nullptr, d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                            n_base, j_base, causal_refiner_scratch_.d_bs_scaled, nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc,
+                            nullptr, d_sample_seeds_, d_sample_pos_, hybrid_k_race, eff_p2g);
                         ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
-                            d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_,
+                            d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_,
                             d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
                     } else {
                         dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
@@ -1039,11 +1126,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             causal_refiner_scratch_.d_q_bf16, bc,
                             static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                             d_sample_temps_, d_part_top12,
-                            bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                            bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                             d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
-                            n_base, j_base, causal_refiner_scratch_.d_bs_scaled, nullptr, nullptr, nullptr, mk_i8_w, mk_i8_sc);
+                            n_base, j_base, causal_refiner_scratch_.d_bs_scaled, nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc,
+                            nullptr, eff_p2g);
                         dspark_int8::launch_dspark_asym_lse_final_pack(
-                            d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_);
+                            d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_);
                     }
                 } else {
                     if (has_conf) {
@@ -1092,17 +1180,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                 d_sample_temps_, d_part_top12,
-                                histories, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                histories, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                 d_draft_out_chunk,
                                 step_bs, step_ms,
                                 paired ? 0 : -1, -1, step_cB,
                                 use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                                 use_r16_u ? res16_scratch_.d_h      : nullptr,
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                                mk_i8_w, mk_i8_sc, step_cM,
-                                d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                eff_mk_i8_w, eff_mk_i8_sc, step_cM,
+                                d_sample_seeds_, d_sample_pos_, hybrid_k_race, eff_p2g);
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
-                                d_part_top12, d_top12_local, histories, n_ctas, 0, asym_k_local, stream_,
+                                d_part_top12, d_top12_local, histories, eff_n_ctas, 0, eff_asym_k_local, stream_,
                                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
                         } else {
                             dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
@@ -1110,16 +1198,16 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                 d_sample_temps_, d_part_top12,
-                                bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                 d_draft_out_chunk,
                                 step_bs, step_ms,
                                 -1, -1, step_cB,
                                 use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                                 use_r16_u ? res16_scratch_.d_h      : nullptr,
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                                mk_i8_w, mk_i8_sc, step_cM);
+                                eff_mk_i8_w, eff_mk_i8_sc, step_cM, eff_p2g);
                             dspark_int8::launch_dspark_asym_lse_final_pack(
-                                d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_);
+                                d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_);
                         }
                     } else {
                         if (has_markov) {
@@ -1205,13 +1293,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                     d_sample_seeds_, d_sample_pos_, d_sample_temps_, gcouple,
                     d_dspark_part_s_, d_dspark_part_id_,
-                    bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream_,
+                    bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, stream_,
                     d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
                     n_base, j_base, causal_refiner_scratch_.d_bs_scaled,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, mk_i8_w, mk_i8_sc);
+                    nullptr, nullptr, nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc, eff_p2g);
                 dspark_int8::dspark_argmax_final_pack_kernel<><<<bc, 64, 0, stream_>>>(
                     d_dspark_part_s_, d_dspark_part_id_, conf_ptr, d_pack, local_next_prev,
-                    bc, n_ctas, local_pack_off);
+                    bc, eff_n_ctas, local_pack_off);
             } else {
                 if (has_conf) {
                     const __nv_bfloat16* conf_x_pre = dspark_conf_x_pre_ptr_ ? dspark_conf_x_pre_ptr_ : d_h4_b_;
@@ -1280,7 +1368,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, gcouple,
                         d_dspark_part_s_, d_dspark_part_id_,
-                        bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream_,
+                        bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, stream_,
                         d_draft_out_chunk,
                         (p19c_5x4_eff || res16_v2_scales || p25b_oco_scale_eff) ? 1.0f : dspark_base_scale,
                         (p19c_5x4_eff || res16_v2_scales || p25b_oco_scale_eff) ? 1.0f : dspark_mk_scale,
@@ -1288,13 +1376,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                         use_r16_u ? res16_scratch_.d_h      : nullptr,
                         use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                        mk_i8_w, mk_i8_sc);
+                        eff_mk_i8_w, eff_mk_i8_sc, eff_p2g);
                     if (p19c_qmix_eff) {
                         dspark_int8::dspark_p19c_pack_qmix_kernel<><<<bc, 256, 0, stream_>>>(
                             d_dspark_part_s_, d_dspark_part_id_, conf_ptr,
                             d_draft_out_chunk, d_sample_temps_, gcouple,
                             d_p19c_sam_tok_, d_p19c_sam_phat_, d_p19c_sam_order_,
-                            d_p19c_pkt_local, bc, K, j, V_local, vocab_off, n_ctas, 0);
+                            d_p19c_pkt_local, bc, K, j, V_local, vocab_off, eff_n_ctas, 0);
                         const auto* d_pkt_src = d_p19c_pkt_local;
                         if (tp4_ring_mode) {
                             if (!comm_.allgather_decode_bytes(d_p19c_pkt_local, d_p19c_pkt_gather, p19c_pkt_bytes, stream_)) {
@@ -1320,7 +1408,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     }
                     dspark_int8::dspark_argmax_final_pack_kernel<><<<bc, 64, 0, stream_>>>(
                         d_dspark_part_s_, d_dspark_part_id_, conf_ptr, d_pack, local_next_prev,
-                        bc, n_ctas, local_pack_off);
+                        bc, eff_n_ctas, local_pack_off);
                 } else {
                     if (has_markov) {
                         if (use_dev_scales) {
@@ -1468,8 +1556,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             ctx.K                    = K;
             ctx.blk                  = blk;
             ctx.n_base               = n_base;
-            ctx.n_ctas               = n_ctas;
-            ctx.asym_k_local         = asym_k_local;
+            ctx.n_ctas               = eff_n_ctas;
+            ctx.asym_k_local         = eff_asym_k_local;
             ctx.hybrid_k_race        = hybrid_k_race;
             ctx.has_conf             = has_conf;
             ctx.use_tp4_ring_graph   = use_tp4_ring_graph;
@@ -1480,8 +1568,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             ctx.use_r16_u            = res16_fuse_in_markov && !res16_adapter_.all_lambdas_zero;
             ctx.dspark_base_scale    = dspark_base_scale;
             ctx.dspark_mk_scale      = dspark_mk_scale;
-            ctx.mk_i8_w              = mk_i8_w;
-            ctx.mk_i8_sc             = mk_i8_sc;
+            ctx.mk_i8_w              = eff_mk_i8_w;
+            ctx.mk_i8_sc             = eff_mk_i8_sc;
+            ctx.eff_v_local          = V_eff;
+            ctx.prune_to_global      = eff_p2g;
             last_dspark_cont_ctx_    = ctx;
         }
     };
@@ -1650,6 +1740,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.blk          = blk;
             fkey.use_int8      = use_g16_head ? 3u : (use_packed7 ? 2u : (int8_head ? 1u : 0u));
             fkey.use_int4      = int4_head.valid() ? 1u : 0u;
+            fkey.use_vocab_prune = use_pruned_vocab ? 1u : 0u;
             fkey.use_svd       = (svd_head != nullptr) ? 1u : 0u;
             fkey.svd_rescore_k = (svd_head != nullptr) ? static_cast<uint16_t>(svd_rescore_k) : 0u;
             fkey.save_logits  = static_cast<uint8_t>(
@@ -1699,9 +1790,28 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 launched_full_graph = true;
                 if (h_dspark_stamps_) ++dspark_profile_.hits;
             } else if (dspark_full_graphs_.should_capture_on_miss(fkey, B)) {
+                if (const uint64_t gfloor = env_graph_free_floor_mib(); gfloor > 0ULL) {
+                    uint64_t avail_mib = 0ULL;
+                    const size_t gmin = env_graph_min_keep();
+                    if (ds41::kv_vmm::read_proc_memavailable_mib_noalloc(avail_mib) &&
+                        avail_mib < gfloor && dspark_full_graphs_.size() > gmin) {
+                        (void)cudaStreamSynchronize(stream_);
+                        const size_t n_ev = dspark_full_graphs_.evict_under_pressure(/*max_evict=*/2u, gmin);
+                        if (n_ev > 0u) {
+                            uint64_t after_mib = 0ULL;
+                            (void)ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after_mib);
+                            std::fprintf(stderr,
+                                "[ds41-mem] rank=%d dspark full graph pressure evict=%zu held=%zu avail=%llu->%llu MiB (floor=%llu)\n",
+                                weights_->rank(), n_ev, dspark_full_graphs_.size(),
+                                static_cast<unsigned long long>(avail_mib),
+                                static_cast<unsigned long long>(after_mib),
+                                static_cast<unsigned long long>(gfloor));
+                        }
+                    }
+                }
                 cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+                std::string cap_err;
                 if (cap_begin == cudaSuccess) {
-                    std::string cap_err;
                     const bool full_ok = run_full_eager(&cap_err);
                     // Ring-graph capture uses GPU ring ops that do not advance comm_seq_ on replay;
                     // restore comm_seq_ so capture, replay, and fallback stay in exact parity across ranks.
@@ -1736,6 +1846,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
                 if (!launched_full_graph) {
                     dspark_full_graphs_.record_capture_failure(fkey);
+                    log_draft_capture_failure(weights_->rank(), "draft", B, cap_err);
                     if (h_dspark_stamps_) ++dspark_profile_.failures;
                 }
             }
@@ -1895,9 +2006,28 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
             launched_body_graph = true;
         } else if (dspark_body_graphs_.should_capture_on_miss(gkey, B)) {
+            if (const uint64_t gfloor = env_graph_free_floor_mib(); gfloor > 0ULL) {
+                uint64_t avail_mib = 0ULL;
+                const size_t gmin = env_graph_min_keep();
+                if (ds41::kv_vmm::read_proc_memavailable_mib_noalloc(avail_mib) &&
+                    avail_mib < gfloor && dspark_body_graphs_.size() > gmin) {
+                    (void)cudaStreamSynchronize(stream_);
+                    const size_t n_ev = dspark_body_graphs_.evict_under_pressure(/*max_evict=*/2u, gmin);
+                    if (n_ev > 0u) {
+                        uint64_t after_mib = 0ULL;
+                        (void)ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after_mib);
+                        std::fprintf(stderr,
+                            "[ds41-mem] rank=%d dspark body graph pressure evict=%zu held=%zu avail=%llu->%llu MiB (floor=%llu)\n",
+                            weights_->rank(), n_ev, dspark_body_graphs_.size(),
+                            static_cast<unsigned long long>(avail_mib),
+                            static_cast<unsigned long long>(after_mib),
+                            static_cast<unsigned long long>(gfloor));
+                    }
+                }
+            }
             cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+            std::string cap_err;
             if (cap_begin == cudaSuccess) {
-                std::string cap_err;
                 const bool body_ok = run_dspark_body_eager(B, blk, body_needs_conf, &cap_err);
                 comm_seq_ = saved_body_comm_seq;
                 cudaGraph_t graph = nullptr;
@@ -1928,6 +2058,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
             if (!launched_body_graph) {
                 dspark_body_graphs_.record_capture_failure(gkey);
+                log_draft_capture_failure(weights_->rank(), "drafter body", B, cap_err);
                 if (h_dspark_stamps_) ++dspark_profile_.failures;
             }
         }
@@ -2121,7 +2252,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
             }
             bool used_fast_head = false;
-            if (svd_head) {
+            if (use_pruned_vocab) {
+                used_fast_head = ds41::dspark_vocab_prune::cuda::launch_pruned_mxfp4_draft_head(
+                    d_head_in, prune_head, d_logits_local_, rows_head, V_eff, H, stream_);
+                if (!used_fast_head) {
+                    if (err_out) *err_out = "Invalid pruned MXFP4 draft head launch";
+                    return false;
+                }
+            }
+            if (!used_fast_head && svd_head) {
                 used_fast_head = dspark_svd::launch_dspark_svd_head(
                     d_head_in, *svd_head, dspark_svd_scratch_, d_logits_local_,
                     rows_head, V_local, H, svd_rescore_k,
@@ -2201,13 +2340,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 causal_refiner_scratch_.d_q_bf16, bc,
                                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                 d_sample_temps_, d_part_top12,
-                                bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                 d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
                                 n_base, j_base, causal_refiner_scratch_.d_bs_scaled,
-                                nullptr, nullptr, nullptr, nullptr, nullptr,
-                                nullptr, d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc,
+                                nullptr, d_sample_seeds_, d_sample_pos_, hybrid_k_race, eff_p2g);
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
-                                d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_,
+                                d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_,
                                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
                         } else {
                             dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
@@ -2215,11 +2354,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 causal_refiner_scratch_.d_q_bf16, bc,
                                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                 d_sample_temps_, d_part_top12,
-                                bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                 d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
-                                n_base, j_base, causal_refiner_scratch_.d_bs_scaled);
+                                n_base, j_base, causal_refiner_scratch_.d_bs_scaled,
+                                nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc, nullptr, eff_p2g);
                             dspark_int8::launch_dspark_asym_lse_final_pack(
-                                d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_);
+                                d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_);
                         }
                     } else {
                         if (has_conf) {
@@ -2258,17 +2398,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                     static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                                     static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                     d_sample_temps_, d_part_top12,
-                                    bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                    bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                     d_draft_out_chunk,
                                     step_bs, step_ms,
                                     -1, -1, step_cB,
                                     use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                                     use_r16_u ? res16_scratch_.d_h      : nullptr,
                                     use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                                    mk_i8_w, mk_i8_sc, step_cM,
-                                    d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                    eff_mk_i8_w, eff_mk_i8_sc, step_cM,
+                                    d_sample_seeds_, d_sample_pos_, hybrid_k_race, eff_p2g);
                                 ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
-                                    d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_,
+                                    d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_,
                                     d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
                             } else {
                                 dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
@@ -2276,16 +2416,16 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                     static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                                     static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                     d_sample_temps_, d_part_top12,
-                                    bc, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                    bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, eff_asym_k_local, stream_,
                                     d_draft_out_chunk,
                                     step_bs, step_ms,
                                     -1, -1, step_cB,
                                     use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                                     use_r16_u ? res16_scratch_.d_h      : nullptr,
                                     use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                                    mk_i8_w, mk_i8_sc, step_cM);
+                                    eff_mk_i8_w, eff_mk_i8_sc, step_cM, eff_p2g);
                                 dspark_int8::launch_dspark_asym_lse_final_pack(
-                                    d_part_top12, d_top12_local, bc, n_ctas, 0, asym_k_local, stream_);
+                                    d_part_top12, d_top12_local, bc, eff_n_ctas, 0, eff_asym_k_local, stream_);
                             }
                         } else {
                             if (has_markov) {
@@ -2402,12 +2542,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, gcouple,
                         d_dspark_part_s_, d_dspark_part_id_,
-                        bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream_,
+                        bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, stream_,
                         d_draft_out_chunk, 1.0f, causal_refiner_w_.h_logit_scale[j],
-                        n_base, j_base, causal_refiner_scratch_.d_bs_scaled);
+                        n_base, j_base, causal_refiner_scratch_.d_bs_scaled,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, eff_mk_i8_w, eff_mk_i8_sc, eff_p2g);
                     dspark_int8::dspark_argmax_final_pack_kernel<><<<bc, 64, 0, stream_>>>(
                         d_dspark_part_s_, d_dspark_part_id_, conf_ptr, d_pack, nullptr,
-                        bc, n_ctas, 0);
+                        bc, eff_n_ctas, 0);
                 } else {
                     if (has_conf) {
                         const __nv_bfloat16* conf_x_pre = dspark_conf_x_pre_ptr_ ? dspark_conf_x_pre_ptr_ : d_h4_b_;
@@ -2445,17 +2586,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                             d_sample_seeds_, d_sample_pos_, d_sample_temps_, gcouple,
                             d_dspark_part_s_, d_dspark_part_id_,
-                            bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream_,
+                            bc, K, j, V_eff, vocab_off, D_mk, eff_n_ctas, stream_,
                             d_draft_out_chunk,
                             step_bs, step_ms,
                             -1, -1, step_cB, step_cM, nullptr,
                             use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                             use_r16_u ? res16_scratch_.d_h      : nullptr,
                             use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                            mk_i8_w, mk_i8_sc);
+                            eff_mk_i8_w, eff_mk_i8_sc, eff_p2g);
                         dspark_int8::dspark_argmax_final_pack_kernel<><<<bc, 64, 0, stream_>>>(
                             d_dspark_part_s_, d_dspark_part_id_, conf_ptr, d_pack, nullptr,
-                            bc, n_ctas, 0);
+                            bc, eff_n_ctas, 0);
                     } else {
                         if (has_markov) {
                             if (use_dev_scales) {
@@ -2584,6 +2725,7 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
     }
 
     const int V_local   = hw.rows;
+    const int V_eff     = (ctx.eff_v_local > 0) ? ctx.eff_v_local : V_local;
     const int vocab_off = weights_->head_vocab_offset();
     const int D_mk      = eff_mk_embed.cols;
     const int H         = kHiddenSize;
@@ -2686,13 +2828,13 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                 d_sample_temps_, d_part_top12,
-                1, ctx.K, j_blk, V_local, vocab_off, D_mk, ctx.n_ctas, ctx.asym_k_local, stream_,
+                1, ctx.K, j_blk, V_eff, vocab_off, D_mk, ctx.n_ctas, ctx.asym_k_local, stream_,
                 nullptr, step_bs, step_ms, -1, -1, step_cB,
                 ctx.use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                 ctx.use_r16_u ? res16_scratch_.d_h      : nullptr,
                 ctx.use_r16_u ? res16_scratch_.d_lam    : nullptr,
                 ctx.mk_i8_w, ctx.mk_i8_sc, step_cM,
-                d_sample_seeds_, d_sample_pos_, ctx.hybrid_k_race);
+                d_sample_seeds_, d_sample_pos_, ctx.hybrid_k_race, ctx.prune_to_global);
             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                 d_part_top12, d_top12_local, 1, ctx.n_ctas, 0, ctx.asym_k_local, stream_,
                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j_blk, ctx.hybrid_k_race);
@@ -2702,12 +2844,12 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                 d_sample_temps_, d_part_top12,
-                1, ctx.K, j_blk, V_local, vocab_off, D_mk, ctx.n_ctas, ctx.asym_k_local, stream_,
+                1, ctx.K, j_blk, V_eff, vocab_off, D_mk, ctx.n_ctas, ctx.asym_k_local, stream_,
                 nullptr, step_bs, step_ms, -1, -1, step_cB,
                 ctx.use_r16_u ? res16_adapter_.d_u_rank : nullptr,
                 ctx.use_r16_u ? res16_scratch_.d_h      : nullptr,
                 ctx.use_r16_u ? res16_scratch_.d_lam    : nullptr,
-                ctx.mk_i8_w, ctx.mk_i8_sc, step_cM);
+                ctx.mk_i8_w, ctx.mk_i8_sc, step_cM, ctx.prune_to_global);
             dspark_int8::launch_dspark_asym_lse_final_pack(
                 d_part_top12, d_top12_local, 1, ctx.n_ctas, 0, ctx.asym_k_local, stream_);
         }

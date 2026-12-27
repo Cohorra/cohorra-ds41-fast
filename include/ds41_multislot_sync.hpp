@@ -324,9 +324,12 @@ inline uint64_t fold_runtime_collective_agreement(
 inline constexpr int kMaxBatchSnapSlots = 64; // Matches kMaxSlots (64); 772 B by-value kernel arg
 
 struct SpecSnapshotSlotDesc {
-    int32_t slot_id = -1;
+    int32_t slot_id  = -1;
     int32_t base_pos = 0;
-    int32_t snap_cnt = 0;
+    uint8_t snap_cnt = 0u; // 1..kMaxTotalSpecSnapRing (33)
+    uint8_t snap_off = 0u; // 0..kMaxSpecSnapRows-1 (191)
+    uint8_t even_off = 0u; // 0..kMaxSpecEvenTotal-1 (159)
+    uint8_t even_cap = 0u; // 1..kMaxSpecEvenPerSlot (17)
 };
 
 struct SpecSnapshotBatchMeta {
@@ -340,16 +343,28 @@ static_assert(sizeof(SpecSnapshotBatchMeta) <= 1024u,
               "SpecSnapshotBatchMeta must stay compact (< 1 KiB)");
 
 struct SpecSnapshotSlotPlan {
-    int32_t slot_id = -1;
+    int32_t slot_id  = -1;
     int32_t base_pos = 0;
     int32_t snap_cnt = 0;
-    int32_t last_k = 0;
+    int32_t last_k   = 0;
+    int32_t snap_off = 0;
+    int32_t even_off = 0;
+    int32_t even_cap = 0;
 };
 
-// Validates all inputs upfront (fail-closed) and packs deduplicated per-slot
-// snapshot descriptors into `out_plan` (`out_count <= count`). If a slot appears
-// more than once, retains `max(snap_cnt)` for ring copy coverage and the final
-// `max_draft_k` for host `slot_snap_k_` parity with the sequential loop.
+// Packs `(even_cap << 16) | even_off` for `d_slot_snap_even_meta_[slot]`.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr uint32_t pack_spec_even_meta(int32_t even_off, int32_t even_cap) noexcept {
+    return (static_cast<uint32_t>(even_cap & 0xFFFF) << 16) |
+           static_cast<uint32_t>(even_off & 0xFFFF);
+}
+
+// Validates all inputs upfront (fail-closed), accepts k <= kMaxTotalSpecK (32),
+// and packs deduplicated per-slot snapshot descriptors with flat batch-row offsets
+// into `out_plan` (`out_count <= count`, total rows <= kMaxSpecSnapRows = 192,
+// total even slots <= kMaxSpecEvenTotal = 160).
 inline bool pack_spec_snapshot_plan_fixed(
     const int32_t* slot_ids,
     const int32_t* max_draft_ks,
@@ -358,18 +373,21 @@ inline bool pack_spec_snapshot_plan_fixed(
     const int* slot_seq_lens,
     SpecSnapshotSlotPlan* out_plan,
     int out_cap,
-    int& out_count
+    int& out_count,
+    int start_snap_row = 0,
+    int start_even_row = 0
 ) noexcept {
     out_count = 0;
     if (count == 0) return true;
     if (count < 0 || !slot_ids || !max_draft_ks || !slot_seq_lens ||
-        !out_plan || out_cap <= 0 || max_slots <= 0 || max_slots > 128) {
+        !out_plan || out_cap <= 0 || max_slots <= 0 || max_slots > 128 ||
+        start_snap_row < 0 || start_even_row < 0) {
         return false;
     }
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxTotalSpecK) {
             return false;
         }
     }
@@ -379,17 +397,32 @@ inline bool pack_spec_snapshot_plan_fixed(
         const int32_t s = slot_ids[i];
         const int32_t k = max_draft_ks[i];
         const int32_t base_pos = static_cast<int32_t>(slot_seq_lens[s]);
-        const int32_t snap_cnt = std::min<int32_t>(kv_layout::kMaxSpecSnapRing, k + 1);
+        const int32_t snap_cnt = std::min<int32_t>(kv_layout::kMaxTotalSpecSnapRing, k + 1);
         const int existing = static_cast<int>(slot_to_idx[s]);
         if (existing < 0) {
             if (out_count >= out_cap) return false;
             slot_to_idx[s] = static_cast<int16_t>(out_count);
-            out_plan[out_count++] = SpecSnapshotSlotPlan{s, base_pos, snap_cnt, k};
+            out_plan[out_count++] = SpecSnapshotSlotPlan{s, base_pos, snap_cnt, k, 0, 0, 0};
         } else {
             auto& dst = out_plan[existing];
             if (snap_cnt > dst.snap_cnt) dst.snap_cnt = snap_cnt;
             dst.last_k = k;
         }
+    }
+    int cur_snap = start_snap_row;
+    int cur_even = start_even_row;
+    for (int i = 0; i < out_count; ++i) {
+        const int32_t ec = (out_plan[i].snap_cnt + 1) / 2;
+        if (cur_snap + out_plan[i].snap_cnt > kv_layout::kMaxSpecSnapRows ||
+            cur_even + ec > kv_layout::kMaxSpecEvenTotal) {
+            out_count = 0;
+            return false;
+        }
+        out_plan[i].snap_off = cur_snap;
+        out_plan[i].even_off = cur_even;
+        out_plan[i].even_cap = ec;
+        cur_snap += out_plan[i].snap_cnt;
+        cur_even += ec;
     }
     return true;
 }
@@ -400,17 +433,20 @@ inline bool build_spec_snapshot_plan(
     int count,
     int max_slots,
     const int* slot_seq_lens,
-    std::vector<SpecSnapshotSlotPlan>& out_plan
+    std::vector<SpecSnapshotSlotPlan>& out_plan,
+    int start_snap_row = 0,
+    int start_even_row = 0
 ) {
     out_plan.clear();
     if (count == 0) return true;
-    if (count < 0 || !slot_ids || !max_draft_ks || !slot_seq_lens || max_slots <= 0) {
+    if (count < 0 || !slot_ids || !max_draft_ks || !slot_seq_lens || max_slots <= 0 ||
+        start_snap_row < 0 || start_even_row < 0) {
         return false;
     }
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxTotalSpecK) {
             return false;
         }
     }
@@ -420,16 +456,31 @@ inline bool build_spec_snapshot_plan(
         const int32_t s = slot_ids[i];
         const int32_t k = max_draft_ks[i];
         const int32_t base_pos = static_cast<int32_t>(slot_seq_lens[s]);
-        const int32_t snap_cnt = std::min<int32_t>(kv_layout::kMaxSpecSnapRing, k + 1);
+        const int32_t snap_cnt = std::min<int32_t>(kv_layout::kMaxTotalSpecSnapRing, k + 1);
         const int existing = slot_to_idx[static_cast<size_t>(s)];
         if (existing < 0) {
             slot_to_idx[static_cast<size_t>(s)] = static_cast<int32_t>(out_plan.size());
-            out_plan.push_back(SpecSnapshotSlotPlan{s, base_pos, snap_cnt, k});
+            out_plan.push_back(SpecSnapshotSlotPlan{s, base_pos, snap_cnt, k, 0, 0, 0});
         } else {
             auto& dst = out_plan[static_cast<size_t>(existing)];
             if (snap_cnt > dst.snap_cnt) dst.snap_cnt = snap_cnt;
             dst.last_k = k;
         }
+    }
+    int cur_snap = start_snap_row;
+    int cur_even = start_even_row;
+    for (auto& p : out_plan) {
+        const int32_t ec = (p.snap_cnt + 1) / 2;
+        if (cur_snap + p.snap_cnt > kv_layout::kMaxSpecSnapRows ||
+            cur_even + ec > kv_layout::kMaxSpecEvenTotal) {
+            out_plan.clear();
+            return false;
+        }
+        p.snap_off = cur_snap;
+        p.even_off = cur_even;
+        p.even_cap = ec;
+        cur_snap += p.snap_cnt;
+        cur_even += ec;
     }
     return true;
 }
@@ -445,7 +496,13 @@ inline SpecSnapshotBatchMeta pack_spec_snapshot_chunk(
     meta.count = n;
     for (int i = 0; i < n; ++i) {
         const auto& p = plan[offset + i];
-        meta.items[i] = SpecSnapshotSlotDesc{p.slot_id, p.base_pos, p.snap_cnt};
+        meta.items[i] = SpecSnapshotSlotDesc{
+            p.slot_id,
+            p.base_pos,
+            static_cast<uint8_t>(p.snap_cnt),
+            static_cast<uint8_t>(p.snap_off),
+            static_cast<uint8_t>(p.even_off),
+            static_cast<uint8_t>(p.even_cap)};
     }
     return meta;
 }

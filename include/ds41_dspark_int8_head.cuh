@@ -1952,7 +1952,8 @@ void dspark_markov_argmax_batched_part_kernel(
     const float* __restrict__ res16_h = nullptr,
     const float* __restrict__ res16_lam = nullptr,
     const int8_t* __restrict__ mk_head_i8 = nullptr,
-    const float* __restrict__ mk_head_sc = nullptr
+    const float* __restrict__ mk_head_sc = nullptr,
+    const int32_t* __restrict__ prune_to_global = nullptr
 ) {
     static_assert(MAX_D_MK == 256 || MAX_D_MK == 512, "MAX_D_MK must be 256 or 512");
     constexpr int THREADS  = N_WARPS * 32;
@@ -2040,9 +2041,10 @@ void dspark_markov_argmax_batched_part_kernel(
                 : 0.0f;
         }
     }
+    const int32_t sentinel_id = (prune_to_global != nullptr) ? (1 << 30) : vocab_off;
     if (lane < bc_cur) {
         sm_s[wid][lane]  = -1e300;
-        sm_id[wid][lane] = vocab_off;
+        sm_id[wid][lane] = sentinel_id;
     }
     __syncthreads();
 
@@ -2263,8 +2265,11 @@ void dspark_markov_argmax_batched_part_kernel(
     auto run_phase_b_tile = [&](int v_base, int r_lim, bool lv_preloaded) {
         if constexpr (V_TILE == 32) {
             const int v = v_base + lane;
-            const int gid = vocab_off + v;
-            const bool v_ok = (lane < r_lim);
+            const bool in_range = (lane < r_lim);
+            const int32_t gid = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid >= 0);
 
             #pragma unroll 1
             for (int bi = 0; bi < bc_cur; ++bi) {
@@ -2327,18 +2332,23 @@ void dspark_markov_argmax_batched_part_kernel(
                             my_id = oid;
                         }
                     }
+                    __syncwarp();
                     if (lane == 0) {
                         sm_s[wid][bi] = my_s;
                         sm_id[wid][bi] = my_id;
                     }
+                    __syncwarp();
                 }
             }
         } else {
             const int half = lane >> 4;
             const int l16  = lane & 15;
             const int v    = v_base + l16;
-            const int gid  = vocab_off + v;
-            const bool v_ok = (l16 < r_lim);
+            const bool in_range = (l16 < r_lim);
+            const int32_t gid = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid >= 0);
             const unsigned half_mask = half ? 0xFFFF0000u : 0x0000FFFFu;
 
             #pragma unroll 1
@@ -2370,7 +2380,7 @@ void dspark_markov_argmax_batched_part_kernel(
                 }
 
                 double my_s = bi_ok ? sm_s[wid][bi] : -1e300;
-                int32_t my_id = bi_ok ? sm_id[wid][bi] : vocab_off;
+                int32_t my_id = bi_ok ? sm_id[wid][bi] : sentinel_id;
                 bool beat = false;
 
                 if (bi_ok) {
@@ -2403,10 +2413,12 @@ void dspark_markov_argmax_batched_part_kernel(
                                 my_id = oid;
                             }
                         }
+                        __syncwarp(half_mask);
                         if (l16 == 0) {
                             sm_s[wid][bi] = my_s;
                             sm_id[wid][bi] = my_id;
                         }
+                        __syncwarp(half_mask);
                     }
                 }
             }
@@ -2431,8 +2443,11 @@ void dspark_markov_argmax_batched_part_kernel(
 
             if constexpr (V_TILE == 32) {
                 const int v = v_base0 + lane;
-                const int gid = vocab_off + v;
-                const bool v_ok = (lane < r_lim0);
+                const bool in_range = (lane < r_lim0);
+                const int32_t gid = in_range
+                    ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                    : -1;
+                const bool v_ok = in_range && (gid >= 0);
                 #pragma unroll 1
                 for (int bi = 0; bi < bc_cur; ++bi) {
                     const size_t roff = sm_row_off[bi];
@@ -2456,7 +2471,7 @@ void dspark_markov_argmax_batched_part_kernel(
                     }
                     // Warp peak-logit reduction into sm_s[wid][bi] / sm_id[wid][bi]
                     float mlv = (v_ok && isfinite(lv)) ? lv : -3.4e38f;
-                    int32_t mgid = gid;
+                    int32_t mgid = v_ok ? gid : -1;
                     #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) {
                         const float ol = __shfl_down_sync(0xFFFFFFFFu, mlv, off);
@@ -2472,8 +2487,11 @@ void dspark_markov_argmax_batched_part_kernel(
                 const int half = lane >> 4;
                 const int l16  = lane & 15;
                 const int v    = v_base0 + l16;
-                const int gid  = vocab_off + v;
-                const bool v_ok = (l16 < r_lim0);
+                const bool in_range = (l16 < r_lim0);
+                const int32_t gid = in_range
+                    ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                    : -1;
+                const bool v_ok = in_range && (gid >= 0);
                 const unsigned half_mask = half ? 0xFFFF0000u : 0x0000FFFFu;
                 #pragma unroll 1
                 for (int bp = 0; bp < bc_cur; bp += 2) {
@@ -2497,7 +2515,7 @@ void dspark_markov_argmax_batched_part_kernel(
                     }
                     if (bi_ok) {
                         float mlv = (v_ok && isfinite(lv)) ? lv : -3.4e38f;
-                        int32_t mgid = gid;
+                        int32_t mgid = v_ok ? gid : -1;
                         #pragma unroll
                         for (int off = 8; off > 0; off >>= 1) {
                             const float ol = __shfl_down_sync(half_mask, mlv, off, 16);
@@ -2517,24 +2535,27 @@ void dspark_markov_argmax_batched_part_kernel(
         // ONE warp evaluates exact FP64 Gumbel on the CTA's top-2 peak Wave-0 logits per `bi`!
         if (tid < bc_cur && !sm_greedy[tid]) {
             double b1 = -1e300, b2 = -1e300;
-            int32_t g1 = vocab_off, g2 = vocab_off;
+            int32_t g1 = (prune_to_global != nullptr) ? -1 : vocab_off;
+            int32_t g2 = g1;
             #pragma unroll
             for (int w = 0; w < N_WARPS; ++w) {
                 const double lv_w = sm_s[w][tid];
                 const int32_t gid_w = sm_id[w][tid];
-                if (lv_w > b1) {
-                    b2 = b1; g2 = g1;
-                    b1 = lv_w; g1 = gid_w;
-                } else if (lv_w > b2) {
-                    b2 = lv_w; g2 = gid_w;
+                if (gid_w >= 0) {
+                    if (lv_w > b1) {
+                        b2 = b1; g2 = g1;
+                        b1 = lv_w; g1 = gid_w;
+                    } else if (lv_w > b2) {
+                        b2 = lv_w; g2 = gid_w;
+                    }
                 }
             }
             double s_lb = -1e300;
-            if (b1 > -1e37) {
+            if (b1 > -1e37 && g1 >= 0) {
                 const double gn1 = philox_gumbel_f64(sm_seed[tid], sm_pos[tid], static_cast<uint32_t>(g1));
                 s_lb = fmax(s_lb, fma(gcouple, gn1, __dmul_rn(b1, sm_inv_t[tid])));
             }
-            if (b2 > -1e37 && g2 != g1) {
+            if (b2 > -1e37 && g2 >= 0 && g2 != g1) {
                 const double gn2 = philox_gumbel_f64(sm_seed[tid], sm_pos[tid], static_cast<uint32_t>(g2));
                 s_lb = fmax(s_lb, fma(gcouple, gn2, __dmul_rn(b2, sm_inv_t[tid])));
             }
@@ -2545,10 +2566,10 @@ void dspark_markov_argmax_batched_part_kernel(
         }
         __syncthreads();
 
-        // Reset sm_s/sm_id back to (-1e300, vocab_off) before Phase B!
+        // Reset sm_s/sm_id back to (-1e300, sentinel_id) before Phase B!
         if (lane < bc_cur) {
             sm_s[wid][lane]  = -1e300;
-            sm_id[wid][lane] = vocab_off;
+            sm_id[wid][lane] = sentinel_id;
         }
         __syncwarp();
 
@@ -2796,7 +2817,8 @@ inline void launch_dspark_markov_argmax_batched(
     const float* d_res16_h = nullptr,
     const float* d_res16_lam = nullptr,
     const int8_t* d_mk_head_i8 = nullptr,
-    const float* d_mk_head_sc = nullptr
+    const float* d_mk_head_sc = nullptr,
+    const int32_t* d_prune_to_global = nullptr
 ) {
     auto dispatch_i8 = [&](auto i8_tag) {
         constexpr bool I8 = decltype(i8_tag)::value;
@@ -2807,21 +2829,21 @@ inline void launch_dspark_markov_argmax_batched(
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             } else if (bc <= 4) {
                 dspark_markov_argmax_batched_part_kernel<4, 32, 32, 256, I8><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows,
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             } else if (bc <= 8) {
                 dspark_markov_argmax_batched_part_kernel<8, 24, 32, 256, I8><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows,
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             } else {
                 const int y_tiles = (bc + 15) / 16;
                 dspark_markov_argmax_batched_part_kernel<16, 24, 16, 256, I8><<<dim3(n_ctas, y_tiles), 768, 0, stream>>>(
@@ -2829,7 +2851,7 @@ inline void launch_dspark_markov_argmax_batched(
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             }
         } else {
             if (bc == 1) {
@@ -2838,14 +2860,14 @@ inline void launch_dspark_markov_argmax_batched(
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             } else if (bc <= 4) {
                 dspark_markov_argmax_batched_part_kernel<4, 32, 32, 512, I8><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows,
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             } else {
                 const int y_tiles = (bc + 7) / 8;
                 dspark_markov_argmax_batched_part_kernel<8, 16, 32, 512, I8><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
@@ -2853,7 +2875,7 @@ inline void launch_dspark_markov_argmax_batched(
                     d_seeds, d_seq_pos_base, d_temps, gcouple, d_part_s, d_part_id, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_mk_scale_vec, d_mk_logits_bf16_out,
-                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc);
+                    d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
             }
         }
     };
@@ -3141,8 +3163,8 @@ void dspark_markov_top2_clean_batched_part_kernel(
         // Phase B: Clean FP32 top-2 update (ZERO Philox, ZERO log, fast __any_sync skip!)
         if constexpr (V_TILE == 32) {
             const int v = v_base + lane;
-            const int32_t gid = vocab_off + v;
             const bool v_ok = (lane < r_lim);
+            const int32_t gid = v_ok ? (vocab_off + v) : -1;
 
             #pragma unroll 1
             for (int bi = 0; bi < bc_cur; ++bi) {
@@ -3183,8 +3205,8 @@ void dspark_markov_top2_clean_batched_part_kernel(
             const int half = lane >> 4;
             const int l16  = lane & 15;
             const int v    = v_base + l16;
-            const int32_t gid = vocab_off + v;
             const bool v_ok = (l16 < r_lim);
+            const int32_t gid = v_ok ? (vocab_off + v) : -1;
             const unsigned half_mask = half ? 0xFFFF0000u : 0x0000FFFFu;
 
             #pragma unroll 1
@@ -3720,8 +3742,8 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
         // Phase B: Clean FP32 Top-4 + Exact Residual Tail LSE (fast __any_sync bypass on 99.8% of tiles!)
         if constexpr (V_TILE == 32) {
             const int v = v_base + lane;
-            const int32_t gid = vocab_off + v;
             const bool v_ok = (lane < r_lim);
+            const int32_t gid = v_ok ? (vocab_off + v) : -1;
 
             #pragma unroll 1
             for (int bi = 0; bi < bc_cur; ++bi) {
@@ -3806,8 +3828,8 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
             const int half = lane >> 4;
             const int l16  = lane & 15;
             const int v    = v_base + l16;
-            const int32_t gid = vocab_off + v;
             const bool v_ok = (l16 < r_lim);
+            const int32_t gid = v_ok ? (vocab_off + v) : -1;
             const unsigned half_mask = half ? 0xFFFF0000u : 0x0000FFFFu;
 
             #pragma unroll 1
@@ -4205,7 +4227,8 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
     const float* __restrict__ mk_scale_vec = nullptr,
     __nv_bfloat16* __restrict__ mk_logits_bf16_out = nullptr,
     const int8_t* __restrict__ mk_head_i8 = nullptr,
-    const float* __restrict__ mk_head_sc = nullptr
+    const float* __restrict__ mk_head_sc = nullptr,
+    const int32_t* __restrict__ prune_to_global = nullptr
 ) {
     static_assert(MAX_D_MK == 256 || MAX_D_MK == 512, "MAX_D_MK must be 256 or 512");
     static_assert(K_LOCAL >= 1 && K_LOCAL <= ds41::gumbel_top8::kAsymMaxRankCands,
@@ -4512,8 +4535,11 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
         }
         if constexpr (V_TILE == 32) {
             const int v = v_base + lane;
-            const int32_t gid = vocab_off + v;
-            const bool v_ok = (lane < r_lim);
+            const bool in_range = (lane < r_lim);
+            const int32_t gid = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid >= 0);
 
             #pragma unroll 1
             for (int bi = 0; bi < bc_cur; ++bi) {
@@ -4559,6 +4585,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                     for (int off = 16; off > 0; off >>= 1) {
                         lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
                     }
+                    __syncwarp();
                     if (lane == 0) {
                         float tm = sm_tmax[wid][bi];
                         float ts = sm_tsum[wid][bi];
@@ -4570,6 +4597,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
 
                 // Push ONLY beating lanes into sm_v/sm_id in canonical lane order (evicted items fold into tm/ts!)
                 if (beat_mask != 0u) {
+                    __syncwarp();
                     float tm = (lane == 0) ? sm_tmax[wid][bi] : 0.0f;
                     float ts = (lane == 0) ? sm_tsum[wid][bi] : 0.0f;
                     uint32_t m = beat_mask;
@@ -4587,14 +4615,18 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                         sm_tmax[wid][bi] = tm;
                         sm_tsum[wid][bi] = ts;
                     }
+                    __syncwarp();
                 }
             }
         } else {
             const int half = lane >> 4;
             const int l16  = lane & 15;
             const int v    = v_base + l16;
-            const int32_t gid = vocab_off + v;
-            const bool v_ok = (l16 < r_lim);
+            const bool in_range = (l16 < r_lim);
+            const int32_t gid = in_range
+                ? ((prune_to_global != nullptr) ? __ldg(prune_to_global + v) : (vocab_off + v))
+                : -1;
+            const bool v_ok = in_range && (gid >= 0);
             const unsigned half_mask = half ? 0xFFFF0000u : 0x0000FFFFu;
 
             #pragma unroll 1
@@ -4641,6 +4673,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                         for (int off = 8; off > 0; off >>= 1) {
                             lsum += __shfl_down_sync(half_mask, lsum, off, 16);
                         }
+                        __syncwarp(half_mask);
                         if (l16 == 0) {
                             float tm = sm_tmax[wid][bi];
                             float ts = sm_tsum[wid][bi];
@@ -4651,6 +4684,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                     }
 
                     if (beat_mask != 0u) {
+                        __syncwarp(half_mask);
                         float tm = (l16 == 0) ? sm_tmax[wid][bi] : 0.0f;
                         float ts = (l16 == 0) ? sm_tsum[wid][bi] : 0.0f;
                         uint32_t m = beat_mask;
@@ -4669,6 +4703,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                             sm_tmax[wid][bi] = tm;
                             sm_tsum[wid][bi] = ts;
                         }
+                        __syncwarp(half_mask);
                     }
                 }
             }
@@ -5432,7 +5467,8 @@ inline void launch_dspark_markov_asym_lse_clean_batched_k(
     const float* d_res16_lam = nullptr,
     const int8_t* d_mk_head_i8 = nullptr,
     const float* d_mk_head_sc = nullptr,
-    const float* d_mk_scale_vec = nullptr
+    const float* d_mk_scale_vec = nullptr,
+    const int32_t* d_prune_to_global = nullptr
 ) {
     auto dispatch_i8 = [&](auto i8_tag) {
         constexpr bool I8 = decltype(i8_tag)::value;
@@ -5443,26 +5479,26 @@ inline void launch_dspark_markov_asym_lse_clean_batched_k(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else if (bc <= 4) {
                     dspark_markov_asym_lse_clean_batched_part_kernel<4, 32, 32, 256, K_LOCAL, I8><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else if (bc <= 8) {
                     dspark_markov_asym_lse_clean_batched_part_kernel<8, 16, 32, 256, K_LOCAL, I8><<<dim3(n_ctas, 1), 512, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else {
                     const int y_tiles = (bc + 15) / 16;
                     dspark_markov_asym_lse_clean_batched_part_kernel<16, 10, 16, 256, K_LOCAL, I8><<<dim3(n_ctas, y_tiles), 320, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 }
             } else {
                 if (bc == 1) {
@@ -5470,14 +5506,14 @@ inline void launch_dspark_markov_asym_lse_clean_batched_k(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else {
                     const int y_tiles = (bc + 3) / 4;
                     dspark_markov_asym_lse_clean_batched_part_kernel<4, 24, 32, 512, K_LOCAL, I8><<<dim3(n_ctas, y_tiles), 768, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 }
             }
         } else {
@@ -5487,26 +5523,26 @@ inline void launch_dspark_markov_asym_lse_clean_batched_k(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else if (bc <= 4) {
                     dspark_markov_asym_lse_clean_batched_part_kernel<4, 32, 32, 256, K_LOCAL, I8><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else if (bc <= 8) {
                     dspark_markov_asym_lse_clean_batched_part_kernel<8, 24, 32, 256, K_LOCAL, I8><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else {
                     const int y_tiles = (bc + 15) / 16;
                     dspark_markov_asym_lse_clean_batched_part_kernel<16, 16, 16, 256, K_LOCAL, I8><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 }
             } else {
                 if (bc == 1) {
@@ -5514,20 +5550,20 @@ inline void launch_dspark_markov_asym_lse_clean_batched_k(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else if (bc <= 4) {
                     dspark_markov_asym_lse_clean_batched_part_kernel<4, 32, 32, 512, K_LOCAL, I8><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 } else {
                     const int y_tiles = (bc + 7) / 8;
                     dspark_markov_asym_lse_clean_batched_part_kernel<8, 16, 32, 512, K_LOCAL, I8><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
                         d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                         d_part_top12, d_draft_logits_out,
                         bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc);
+                        d_res16_u, d_res16_h, d_res16_lam, d_mk_scale_vec, nullptr, d_mk_head_i8, d_mk_head_sc, d_prune_to_global);
                 }
             }
         }
@@ -5560,32 +5596,33 @@ inline void launch_dspark_markov_asym_lse_clean_batched(
     const float* d_res16_lam = nullptr,
     const int8_t* d_mk_head_i8 = nullptr,
     const float* d_mk_head_sc = nullptr,
-    const float* d_mk_scale_vec = nullptr
+    const float* d_mk_scale_vec = nullptr,
+    const int32_t* d_prune_to_global = nullptr
 ) {
     if (k_local >= 12) {
         launch_dspark_markov_asym_lse_clean_batched_k<12>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_prune_to_global);
     } else if (k_local == 4) {
         launch_dspark_markov_asym_lse_clean_batched_k<4>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_prune_to_global);
     } else if (k_local == 2) {
         launch_dspark_markov_asym_lse_clean_batched_k<2>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_prune_to_global);
     } else {
         launch_dspark_markov_asym_lse_clean_batched_k<1>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_prune_to_global);
     }
 }
 

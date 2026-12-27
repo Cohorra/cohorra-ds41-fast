@@ -168,28 +168,31 @@ __global__ void rt_capture_last_hidden_kernel(
     ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
-// Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` before speculative verify
+// Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` into flat
+// `[num_layers, kMaxSpecSnapRows (192), kHeadDim]` starting at `snap_off`.
 __global__ void rt_kv_win_ring_snapshot_kernel(
     const __nv_bfloat16* __restrict__ win_ring, // [max_slots, num_layers, 128, 512]
-    __nv_bfloat16* __restrict__ snap_ring,      // [max_slots, num_layers, kMaxSpecSnapRing, 512]
-    int slot_id, int base_pos, int snap_cnt, int num_layers
+    __nv_bfloat16* __restrict__ snap_ring,      // [num_layers, kMaxSpecSnapRows, 512]
+    int slot_id, int base_pos, int snap_off, int snap_cnt, int num_layers
 ) {
     const int j = static_cast<int>(blockIdx.z);
     const int layer = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (j >= snap_cnt || layer >= num_layers || d >= kHeadDim) return;
+    const int flat_row = snap_off + j;
+    if (flat_row < 0 || flat_row >= kMaxSpecSnapRows) return;
 
     const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
     const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) + ring_slot) * kHeadDim + d;
-    const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSpecSnapRing) + j) * kHeadDim + d;
+    const size_t dst = (static_cast<size_t>(layer) * kMaxSpecSnapRows + static_cast<size_t>(flat_row)) * kHeadDim + d;
     snap_ring[dst] = win_ring[src];
 }
 
-// Batched speculative verify KV snapshot (A3): replaces B_snap * (ring kernel + 3 carry D2Ds +
-// pageable &base_i32 H2D + even_pos memset) with a single fused launch using by-value POD metadata.
+// Batched speculative verify KV snapshot (flat batch-row SWA/even layout):
+// replaces B_snap * (ring kernel + 3 carry D2Ds + H2D + even_pos memset) with one fused launch.
 __global__ void rt_kv_spec_snapshot_batch_kernel(
     const __nv_bfloat16* __restrict__ win_ring,    // [max_slots, num_layers, 128, 512]
-    __nv_bfloat16* __restrict__ snap_ring,         // [max_slots, num_layers, kMaxSpecSnapRing, 512]
+    __nv_bfloat16* __restrict__ snap_ring,         // [num_layers, kMaxSpecSnapRows, 512]
     const float* __restrict__ carry_ckv,           // [max_slots, 3, 512]
     const float* __restrict__ carry_cscore,        // [max_slots, 3, 512]
     const int32_t* __restrict__ carry_pos,         // [max_slots, 3]
@@ -197,7 +200,8 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
     float* __restrict__ snap_carry_cscore,         // [max_slots, 3, 512]
     int32_t* __restrict__ snap_carry_pos,          // [max_slots, 3]
     int32_t* __restrict__ slot_snap_base,          // [max_slots]
-    int32_t* __restrict__ spec_even_pos,           // [max_slots, 3, kMaxSpecEvenSlots]
+    uint32_t* __restrict__ slot_snap_even_meta,    // [max_slots] (even_cap << 16) | even_off
+    int32_t* __restrict__ spec_even_pos,           // [3, kMaxSpecEvenTotal]
     ds41::multislot_sync::SpecSnapshotBatchMeta meta,
     int num_layers
 ) {
@@ -206,9 +210,12 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
     const int b = static_cast<int>(blockIdx.y);
     if (b >= meta.count) return;
     const auto item = meta.items[b];
-    const int slot_id = item.slot_id;
+    const int slot_id  = item.slot_id;
     const int base_pos = item.base_pos;
-    const int snap_cnt = item.snap_cnt;
+    const int snap_cnt = static_cast<int>(item.snap_cnt);
+    const int snap_off = static_cast<int>(item.snap_off);
+    const int even_off = static_cast<int>(item.even_off);
+    const int even_cap = static_cast<int>(item.even_cap);
     const int tid = static_cast<int>(threadIdx.x); // 256 threads
 
     const int blk_x = static_cast<int>(blockIdx.x);
@@ -220,8 +227,8 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
             (static_cast<size_t>(slot_id) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
             static_cast<size_t>(kSwaWindow);
         const size_t dst_layer_base =
-            (static_cast<size_t>(slot_id) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
-            static_cast<size_t>(kMaxSpecSnapRing);
+            static_cast<size_t>(layer) * static_cast<size_t>(kMaxSpecSnapRows) +
+            static_cast<size_t>(snap_off);
         for (int j = grp; j < snap_cnt; j += 4) {
             const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
             const uint4* src4 = reinterpret_cast<const uint4*>(
@@ -231,7 +238,7 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
             dst4[lane] = src4[lane];
         }
     } else if (blk_x == num_layers) {
-        // Bit-exact copy of pre-verify 2:1 odd-token carry state + arm snap_base / clear spec_even_pos.
+        // Bit-exact copy of pre-verify 2:1 odd-token carry state + arm snap_base / clear flat spec_even_pos.
         constexpr int kCarryVec4 = (3 * kHeadDim) / 4; // 3 * 512 / 4 = 384 uint4s (6144 bytes)
         const size_t carry_slot_vec4 = static_cast<size_t>(slot_id) * static_cast<size_t>(kCarryVec4);
         const uint4* src_ckv4 = reinterpret_cast<const uint4*>(carry_ckv) + carry_slot_vec4;
@@ -248,20 +255,25 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
         }
         if (tid == 0) {
             slot_snap_base[slot_id] = base_pos;
+            slot_snap_even_meta[slot_id] = ds41::multislot_sync::pack_spec_even_meta(even_off, even_cap);
         }
-        constexpr int kEvenPosSlots = 3 * kMaxSpecEvenSlots;
-        if (tid < kEvenPosSlots) {
-            spec_even_pos[static_cast<size_t>(slot_id) * static_cast<size_t>(kEvenPosSlots) +
-                          static_cast<size_t>(tid)] = -1;
+        const int total_ep = 3 * even_cap;
+        if (tid < total_ep) {
+            const int src = tid / even_cap;
+            const int e   = tid - src * even_cap;
+            if (even_off + e < kMaxSpecEvenTotal) {
+                spec_even_pos[static_cast<size_t>(src) * static_cast<size_t>(kMaxSpecEvenTotal) +
+                              static_cast<size_t>(even_off + e)] = -1;
+            }
         }
     }
 }
 
 // Restore SWA ring slots `(new_len + j) & 127` for rejected positions `[new_len .. new_len + restore_cnt - 1]`
 __global__ void rt_kv_win_ring_restore_kernel(
-    const __nv_bfloat16* __restrict__ snap_ring, // [max_slots, num_layers, kMaxSpecSnapRing, 512]
+    const __nv_bfloat16* __restrict__ snap_ring, // [num_layers, kMaxSpecSnapRows, 512]
     __nv_bfloat16* __restrict__ win_ring,        // [max_slots, num_layers, 128, 512]
-    int slot_id, int base_pos, int new_len, int restore_cnt, int num_layers
+    int slot_id, int base_pos, int snap_off, int snap_cap, int new_len, int restore_cnt, int num_layers
 ) {
     const int j = static_cast<int>(blockIdx.z);
     const int layer = static_cast<int>(blockIdx.y);
@@ -270,9 +282,9 @@ __global__ void rt_kv_win_ring_restore_kernel(
 
     const int pos = new_len + j;
     const int snap_j = pos - base_pos;
-    if (snap_j < 0 || snap_j >= kMaxSpecSnapRing) return;
+    if (snap_j < 0 || snap_j >= snap_cap || snap_off + snap_j >= kMaxSpecSnapRows) return;
     const int ring_slot = pos & (kSwaWindow - 1);
-    const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSpecSnapRing) + snap_j) * kHeadDim + d;
+    const size_t src = (static_cast<size_t>(layer) * kMaxSpecSnapRows + static_cast<size_t>(snap_off + snap_j)) * kHeadDim + d;
     const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) + ring_slot) * kHeadDim + d;
     win_ring[dst] = snap_ring[src];
 }
@@ -283,10 +295,11 @@ __global__ void rt_csa2_record_spec_even_kernel(
     const float* __restrict__ cscore,
     const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ slot_snap_base, // [max_slots] (-1 => inactive)
-    float* __restrict__ spec_even_ckv,          // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    float* __restrict__ spec_even_cscore,       // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    int32_t* __restrict__ spec_even_pos,        // [max_slots, 3, kMaxSpecEvenSlots]
+    const int32_t* __restrict__ slot_snap_base,       // [max_slots] (-1 => inactive)
+    const uint32_t* __restrict__ slot_snap_even_meta, // [max_slots] (even_cap << 16) | even_off
+    float* __restrict__ spec_even_ckv,                // [3, kMaxSpecEvenTotal, 512]
+    float* __restrict__ spec_even_cscore,             // [3, kMaxSpecEvenTotal, 512]
+    int32_t* __restrict__ spec_even_pos,              // [3, kMaxSpecEvenTotal]
     int M, int src_idx, int wgate_rows
 ) {
     const int m = static_cast<int>(blockIdx.y);
@@ -298,16 +311,21 @@ __global__ void rt_csa2_record_spec_even_kernel(
     const int slot = slot_ids[m];
     const int base = slot_snap_base[slot];
     if (base < 0 || pos < base) return;
+    const uint32_t emeta = slot_snap_even_meta[slot];
+    const int e_off = static_cast<int>(emeta & 0xFFFFu);
+    const int e_cap = static_cast<int>(emeta >> 16);
     const int e_idx = (pos - base) >> 1;
-    if (e_idx < 0 || e_idx >= kMaxSpecEvenSlots) return;
+    if (e_idx < 0 || e_idx >= e_cap || e_off + e_idx >= kMaxSpecEvenTotal) return;
 
-    const size_t dst_base = ((static_cast<size_t>(slot) * 3 + src_idx) * kMaxSpecEvenSlots + e_idx) * kHeadDim;
+    const size_t flat_e = static_cast<size_t>(src_idx) * static_cast<size_t>(kMaxSpecEvenTotal) +
+                          static_cast<size_t>(e_off + e_idx);
+    const size_t dst_base = flat_e * kHeadDim;
     spec_even_ckv[dst_base + d] = ckv[static_cast<size_t>(m) * kHeadDim + d];
     if (d < wgate_rows) {
         spec_even_cscore[dst_base + d] = cscore[static_cast<size_t>(m) * wgate_rows + d];
     }
     if (d == 0) {
-        spec_even_pos[(static_cast<size_t>(slot) * 3 + src_idx) * kMaxSpecEvenSlots + e_idx] = pos;
+        spec_even_pos[flat_e] = pos;
     }
 }
 
@@ -361,13 +379,13 @@ __global__ void rt_kv_restore_carry_kernel(
     const float* __restrict__ snap_carry_ckv,    // [max_slots, 3, 512]
     const float* __restrict__ snap_carry_cscore, // [max_slots, 3, 512]
     const int32_t* __restrict__ snap_carry_pos,  // [max_slots, 3]
-    const float* __restrict__ spec_even_ckv,     // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    const float* __restrict__ spec_even_cscore,  // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    const int32_t* __restrict__ spec_even_pos,   // [max_slots, 3, kMaxSpecEvenSlots]
+    const float* __restrict__ spec_even_ckv,     // [3, kMaxSpecEvenTotal, 512]
+    const float* __restrict__ spec_even_cscore,  // [3, kMaxSpecEvenTotal, 512]
+    const int32_t* __restrict__ spec_even_pos,   // [3, kMaxSpecEvenTotal]
     float* __restrict__ carry_ckv,               // [max_slots, 3, 512]
     float* __restrict__ carry_cscore,            // [max_slots, 3, 512]
     int32_t* __restrict__ carry_pos,             // [max_slots, 3]
-    int slot_id, int new_len
+    int slot_id, int new_len, int even_off, int even_cap
 ) {
     const int src_idx = static_cast<int>(blockIdx.x); // 0, 1, 2
     const int tid = static_cast<int>(threadIdx.x);    // 256 threads
@@ -398,12 +416,15 @@ __global__ void rt_kv_restore_carry_kernel(
         return;
     }
 
-    const int ep_base = cp_idx * kMaxSpecEvenSlots;
+    const int ep_base = src_idx * kMaxSpecEvenTotal + even_off;
     int found = -1;
-    for (int e = 0; e < kMaxSpecEvenSlots; ++e) {
-        if (spec_even_pos[ep_base + e] == target_even) {
-            found = e;
-            break;
+    if (even_off >= 0 && even_cap > 0) {
+        const int lim = min(even_cap, kMaxSpecEvenTotal - even_off);
+        for (int e = 0; e < lim; ++e) {
+            if (spec_even_pos[ep_base + e] == target_even) {
+                found = e;
+                break;
+            }
         }
     }
     if (found >= 0) {
@@ -697,6 +718,392 @@ __global__ void rt_dspark_bidir_attn_kernel(
         O_local + (static_cast<size_t>(m_d) * H_local + hd) * kHeadDim);
     o4[lane]      = pack_u4(o_acc);
     o4[32 + lane] = pack_u4(o_acc + 8);
+}
+
+// ============================================================================
+// SPDX-License-Identifier: Apache-2.0
+// Tensor-Core FlashMLA DSpark Bidirectional Attention (`DS41_DSPARK_TC_ATTN=1`)
+//
+// Adapted from Aldrise/aldrise-dsv41-spark-quant (`src/dspark_drafter.cu`,
+// `k_dspark_sparse_attn_tc`), licensed under the Apache License, Version 2.0
+// (see THIRD_PARTY_LICENSES/Apache-2.0-Aldrise.txt).
+// Copyright 2026 Aldridge Research in Intelligent Systems Engineering (ALDRISE).
+// Modified by Cohorra (2026) for ds41-fast:
+//   - Circular `win_start` ring wraparound (`(w_start + jg) & (kSwaWindow - 1)`)
+//   - `unpack_dspark_window` mixed-K extent + `DS41_DSPARK_K7_PROTECT_MASK` visibility
+//   - `q_blk` mtp.2 demand-pruning stride support
+//   - F32/BF16 `attn_sink` folded into initial online softmax state (overflow & w_cnt=0 safe)
+//   - External RoPE compatibility (1 fewer prologue barrier)
+//   - Warp-per-row coalesced 1024 B `cp.async.cg.L2::128B` with `"memory"` clobber
+//   - Bank-conflict-free `sScore[16][40]` float2 staging (`88,832 B <= 99 KiB` dynamic SMEM)
+// ============================================================================
+static constexpr int kDsparkTcBn     = 32;
+static constexpr int kDsparkTcSqS    = kHeadDim + 8;    // 520 BF16 = 1040 B
+static constexpr int kDsparkTcSkvS   = kHeadDim + 8;    // 520 BF16 = 1040 B
+static constexpr int kDsparkTcSpS    = kDsparkTcBn + 8; //  40 BF16 =   80 B
+static constexpr int kDsparkTcScoreS = kDsparkTcBn + 8; //  40 F32  =  160 B
+static constexpr size_t kDsparkTcAttnSmemBytes =
+    (16 * kDsparkTcSqS + 2 * kDsparkTcBn * kDsparkTcSkvS + 2 * 16 * kDsparkTcSpS) * sizeof(__nv_bfloat16)
+    + (16 * kDsparkTcScoreS + 4 * 16 + 4 * 16) * sizeof(float);
+static_assert(kDsparkTcAttnSmemBytes == 88832u, "Unexpected DSpark TC attn SMEM size");
+
+__device__ __forceinline__ void dspark_tc_cp_async_16(void* dst_smem, const void* src_gmem) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
+                 :: "r"(saddr), "l"(src_gmem) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
+#endif
+}
+
+__device__ __forceinline__ void dspark_tc_cp_async_16_z(void* dst_smem, const void* src_gmem, int src_bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(src_gmem), "r"(src_bytes) : "memory");
+#else
+    if (src_bytes >= 16) {
+        *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
+    } else {
+        *reinterpret_cast<uint4*>(dst_smem) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#endif
+}
+
+__device__ __forceinline__ void dspark_tc_ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t saddr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(saddr));
+#else
+    (void)saddr; r0 = 0u; r1 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void dspark_tc_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, uint32_t saddr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(saddr));
+#else
+    (void)saddr; r0 = 0u; r1 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void dspark_tc_ldmatrix_x4_addr(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t saddr
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
+#else
+    (void)saddr; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+__global__ __launch_bounds__(256, 1) void rt_dspark_bidir_attn_tc_kernel(
+    const __nv_bfloat16* __restrict__ Q_local,     // [B * q_blk, H_local, 512]
+    const __nv_bfloat16* __restrict__ win_kv_pool, // [max_slots, 128, 512]
+    const int32_t* __restrict__ slot_ids,          // [B]
+    const int32_t* __restrict__ win_start,         // [B] starting ring slot (0..127)
+    const int32_t* __restrict__ win_count,         // [B] packed window descriptor
+    const __nv_bfloat16* __restrict__ draft_kv,    // [B * blk, 512]
+    const void* __restrict__ attn_sink,
+    uint32_t sink_dtype,
+    __nv_bfloat16* __restrict__ O_local,           // [B * q_blk, H_local, 512]
+    float softmax_scale,
+    int B, int blk, int H_local, int head_base_global,
+    int q_blk = 0
+) {
+    const int q_stride = (q_blk > 0) ? q_blk : blk;
+    const int m_d      = static_cast<int>(blockIdx.y);
+    const int h_base   = static_cast<int>(blockIdx.x) * 16;
+    if (m_d >= B * q_stride || h_base >= H_local) return;
+    const int h_rem = min(16, H_local - h_base);
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int q_grp  = warp & 3;
+    const int k_half = warp >> 2;
+    const int group  = lane >> 2;
+    const int t4     = lane & 3;
+    const int headA  = group;
+    const int headB  = group + 8;
+    const bool validA = (headA < h_rem);
+    const bool validB = (headB < h_rem);
+
+    const int b = m_d / q_stride;
+    const int j = m_d - b * q_stride;
+
+    const int slot    = slot_ids[b];
+    const int w_start = win_start[b];
+    const auto window = ds41::predraft_p27d::unpack_dspark_window(win_count[b], blk);
+    const int w_cnt     = window.count;
+    const int n_visible = window.visible(j);
+    const int total_kv  = w_cnt + n_visible;
+    const int nchunks   = (total_kv + 31) >> 5;
+
+    const __nv_bfloat16* slot_win   = win_kv_pool + static_cast<size_t>(slot) * kSwaWindow * kHeadDim;
+    const __nv_bfloat16* draft_base = draft_kv + static_cast<size_t>(b * blk) * kHeadDim;
+    const __nv_bfloat16* q_row      = Q_local + (static_cast<size_t>(m_d) * H_local + h_base) * kHeadDim;
+
+    extern __shared__ unsigned char smem_raw[];
+    __nv_bfloat16* sQ   = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+    __nv_bfloat16* sKV0 = sQ   + 16 * kDsparkTcSqS;
+    __nv_bfloat16* sKV1 = sKV0 + kDsparkTcBn * kDsparkTcSkvS;
+    __nv_bfloat16* sP   = sKV1 + kDsparkTcBn * kDsparkTcSkvS;
+    __nv_bfloat16* sPl  = sP   + 16 * kDsparkTcSpS;
+    float* sScore       = reinterpret_cast<float*>(sPl + 16 * kDsparkTcSpS);
+    float* smaxloc      = sScore  + 16 * kDsparkTcScoreS;
+    float* slsum        = smaxloc + 4 * 16;
+
+    // 1. Load Q[h_base .. h_base+h_rem-1, 0..511] (zero-pad h_rem..15)
+    #pragma unroll
+    for (int k = tid; k < 16 * 64; k += 256) {
+        const int rh = k >> 6;
+        const int c8 = k & 63;
+        __nv_bfloat16* dst = sQ + static_cast<size_t>(rh) * kDsparkTcSqS + c8 * 8;
+        if (rh < h_rem) {
+            dspark_tc_cp_async_16(dst, q_row + static_cast<size_t>(rh) * kHeadDim + c8 * 8);
+        } else {
+            dspark_tc_cp_async_16_z(dst, q_row, 0);
+        }
+    }
+    dev_cp_async_commit();
+
+    // Warp-per-row coalesced KV async loader (0 ring-boundary divergence, 0 SMEM bank conflicts).
+    auto issue_kv32 = [&](__nv_bfloat16* dst_buf, int cbase) {
+        const int rem = min(32, total_kv - cbase);
+        const int n_passes = ((rem + 15) >> 4) * 2; // 2 passes (16 rows) if rem<=16, else 4 passes (32 rows)
+        for (int pass = 0; pass < n_passes; ++pass) {
+            const int kl = pass * 8 + warp;
+            __nv_bfloat16* dst = dst_buf + static_cast<size_t>(kl) * kDsparkTcSkvS;
+            if (kl < rem) {
+                const int jg = cbase + kl;
+                const __nv_bfloat16* row_ptr = (jg < w_cnt)
+                    ? (slot_win + static_cast<size_t>((w_start + jg) & (kSwaWindow - 1)) * kHeadDim)
+                    : (draft_base + static_cast<size_t>(jg - w_cnt) * kHeadDim);
+                dspark_tc_cp_async_16(dst + lane * 8, row_ptr + lane * 8);
+                dspark_tc_cp_async_16(dst + (lane + 32) * 8, row_ptr + (lane + 32) * 8);
+            } else {
+                dspark_tc_cp_async_16_z(dst + lane * 8, draft_base, 0);
+                dspark_tc_cp_async_16_z(dst + (lane + 32) * 8, draft_base, 0);
+            }
+        }
+        dev_cp_async_commit();
+    };
+
+    if (nchunks > 0) {
+        issue_kv32(sKV0, 0);
+    }
+    if (nchunks > 1) {
+        issue_kv32(sKV1, 32);
+        dev_cp_async_wait_n<1>();
+    } else {
+        dev_cp_async_wait0();
+    }
+    __syncthreads();
+
+    float o[8][4];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        o[t][0] = 0.0f; o[t][1] = 0.0f; o[t][2] = 0.0f; o[t][3] = 0.0f;
+    }
+
+    // Fold learned attn_sink into initial online softmax state (overflow-safe & total_kv==0 safe).
+    constexpr float kLog2E = 1.44269504088896340736f;
+    const float scale_log2 = softmax_scale * kLog2E;
+    const float sinkA_raw = validA
+        ? dev_load_dense_elem(attn_sink, sink_dtype, static_cast<size_t>(head_base_global + h_base + headA))
+        : -1e30f;
+    const float sinkB_raw = validB
+        ? dev_load_dense_elem(attn_sink, sink_dtype, static_cast<size_t>(head_base_global + h_base + headB))
+        : -1e30f;
+    const bool sinkA_fin = validA && isfinite(sinkA_raw);
+    const bool sinkB_fin = validB && isfinite(sinkB_raw);
+    float mA = sinkA_fin ? (sinkA_raw * kLog2E) : -1e30f;
+    float lA = sinkA_fin ? 1.0f : 0.0f;
+    float mB = sinkB_fin ? (sinkB_raw * kLog2E) : -1e30f;
+    float lB = sinkB_fin ? 1.0f : 0.0f;
+
+    const int q_row_l = lane & 15;
+    const int q_col_l = (lane >> 4) * 8;
+    const int l16     = lane & 15;
+    const int k_row_l = l16 & 7;
+    const int k_col_l = (l16 >> 3) * 8;
+    const int v_rk    = l16;
+    const uint32_t sQ_kbase = static_cast<uint32_t>(__cvta_generic_to_shared(
+        sQ + static_cast<size_t>(q_row_l) * kDsparkTcSqS + k_half * 256 + q_col_l));
+    const int kl0 = q_grp * 8 + 2 * t4;
+
+    for (int c = 0; c < nchunks; ++c) {
+        const int cbase = c * 32;
+        const int rem   = min(32, total_kv - cbase);
+        const int n_ks  = (rem + 15) >> 4;
+        __nv_bfloat16* sKV_cur = (c & 1) ? sKV1 : sKV0;
+
+        // 2. Q @ K^T split across k_half (16 K-steps/warp with 1-stage ldmatrix prefetch)
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        if (q_grp * 8 < rem) {
+            const uint32_t sKV_base = static_cast<uint32_t>(__cvta_generic_to_shared(
+                sKV_cur + static_cast<size_t>(q_grp * 8 + k_row_l) * kDsparkTcSkvS + k_half * 256 + k_col_l));
+            uint32_t a0, a1, a2, a3, b0, b1;
+            dspark_tc_ldmatrix_x4_addr(a0, a1, a2, a3, sQ_kbase);
+            dspark_tc_ldmatrix_x2(b0, b1, sKV_base);
+            #pragma unroll 4
+            for (int kd = 0; kd < 15; ++kd) {
+                const uint32_t off_b = static_cast<uint32_t>((kd + 1) * 32);
+                uint32_t na0, na1, na2, na3, nb0, nb1;
+                dspark_tc_ldmatrix_x4_addr(na0, na1, na2, na3, sQ_kbase + off_b);
+                dspark_tc_ldmatrix_x2(nb0, nb1, sKV_base + off_b);
+                dev_mma_m16n8k16_bf16(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3; b0 = nb0; b1 = nb1;
+            }
+            dev_mma_m16n8k16_bf16(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+        }
+
+        // 3. Bank-conflict-free float2 Split-K2 score reduction & online softmax
+        if (k_half == 1) {
+            *reinterpret_cast<float2*>(&sScore[headA * kDsparkTcScoreS + kl0]) = make_float2(s0, s1);
+            *reinterpret_cast<float2*>(&sScore[headB * kDsparkTcScoreS + kl0]) = make_float2(s2, s3);
+        }
+        __syncthreads();
+
+        const bool ok0 = (kl0 < rem);
+        const bool ok1 = (kl0 + 1 < rem);
+        float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+        if (k_half == 0) {
+            const float2 hiA = *reinterpret_cast<const float2*>(&sScore[headA * kDsparkTcScoreS + kl0]);
+            const float2 hiB = *reinterpret_cast<const float2*>(&sScore[headB * kDsparkTcScoreS + kl0]);
+            s0 += hiA.x; s1 += hiA.y;
+            s2 += hiB.x; s3 += hiB.y;
+            v0 = (validA && ok0) ? (s0 * scale_log2) : -1e30f;
+            v1 = (validA && ok1) ? (s1 * scale_log2) : -1e30f;
+            v2 = (validB && ok0) ? (s2 * scale_log2) : -1e30f;
+            v3 = (validB && ok1) ? (s3 * scale_log2) : -1e30f;
+            float tA = fmaxf(v0, v1), tB = fmaxf(v2, v3);
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+                tA = fmaxf(tA, __shfl_xor_sync(0xFFFFFFFFu, tA, off));
+                tB = fmaxf(tB, __shfl_xor_sync(0xFFFFFFFFu, tB, off));
+            }
+            if (t4 == 0) {
+                smaxloc[q_grp * 16 + headA] = tA;
+                smaxloc[q_grp * 16 + headB] = tB;
+            }
+        }
+        __syncthreads();
+
+        const float cA = fmaxf(fmaxf(smaxloc[headA], smaxloc[16 + headA]),
+                               fmaxf(smaxloc[32 + headA], smaxloc[48 + headA]));
+        const float cB = fmaxf(fmaxf(smaxloc[headB], smaxloc[16 + headB]),
+                               fmaxf(smaxloc[32 + headB], smaxloc[48 + headB]));
+        const float newMA = fmaxf(mA, cA);
+        const float newMB = fmaxf(mB, cB);
+        const float alphaA = (lA > 0.0f) ? ((newMA > mA) ? dev_fast_exp2f(mA - newMA) : 1.0f) : 0.0f;
+        const float alphaB = (lB > 0.0f) ? ((newMB > mB) ? dev_fast_exp2f(mB - newMB) : 1.0f) : 0.0f;
+        if (c > 0) {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                o[t][0] *= alphaA; o[t][1] *= alphaA;
+                o[t][2] *= alphaB; o[t][3] *= alphaB;
+            }
+        }
+        if (k_half == 0) {
+            const float p0 = (validA && ok0) ? dev_fast_exp2f(v0 - newMA) : 0.0f;
+            const float p1 = (validA && ok1) ? dev_fast_exp2f(v1 - newMA) : 0.0f;
+            const float p2 = (validB && ok0) ? dev_fast_exp2f(v2 - newMB) : 0.0f;
+            const float p3 = (validB && ok1) ? dev_fast_exp2f(v3 - newMB) : 0.0f;
+            const __nv_bfloat162 hA = __floats2bfloat162_rn(p0, p1);
+            const __nv_bfloat162 hB = __floats2bfloat162_rn(p2, p3);
+            const float2 fA = __bfloat1622float2(hA), fB = __bfloat1622float2(hB);
+            *reinterpret_cast<__nv_bfloat162*>(&sP[headA * kDsparkTcSpS + kl0]) = hA;
+            *reinterpret_cast<__nv_bfloat162*>(&sP[headB * kDsparkTcSpS + kl0]) = hB;
+            *reinterpret_cast<__nv_bfloat162*>(&sPl[headA * kDsparkTcSpS + kl0]) =
+                __floats2bfloat162_rn(p0 - fA.x, p1 - fA.y);
+            *reinterpret_cast<__nv_bfloat162*>(&sPl[headB * kDsparkTcSpS + kl0]) =
+                __floats2bfloat162_rn(p2 - fB.x, p3 - fB.y);
+            float uA = p0 + p1, uB = p2 + p3;
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+                uA += __shfl_xor_sync(0xFFFFFFFFu, uA, off);
+                uB += __shfl_xor_sync(0xFFFFFFFFu, uB, off);
+            }
+            if (t4 == 0) {
+                slsum[q_grp * 16 + headA] = uA;
+                slsum[q_grp * 16 + headB] = uB;
+            }
+        }
+        __syncthreads();
+
+        lA = fmaf(lA, alphaA, (slsum[headA] + slsum[16 + headA]) + (slsum[32 + headA] + slsum[48 + headA]));
+        lB = fmaf(lB, alphaB, (slsum[headB] + slsum[16 + headB]) + (slsum[32 + headB] + slsum[48 + headB]));
+        mA = newMA;
+        mB = newMB;
+
+        // 4. Double-BF16 P @ V (all 8 warps own 64 output cols each)
+        for (int ks = 0; ks < n_ks; ++ks) {
+            const int k0 = ks * 16;
+            uint32_t a0, a1, a2, a3, l0, l1, l2, l3;
+            const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(
+                sP + static_cast<size_t>(q_row_l) * kDsparkTcSpS + k0 + q_col_l));
+            const uint32_t sl_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+                sPl + static_cast<size_t>(q_row_l) * kDsparkTcSpS + k0 + q_col_l));
+            dspark_tc_ldmatrix_x4_addr(a0, a1, a2, a3, sa);
+            dspark_tc_ldmatrix_x4_addr(l0, l1, l2, l3, sl_addr);
+            const uint32_t sV_kbase = static_cast<uint32_t>(__cvta_generic_to_shared(
+                sKV_cur + static_cast<size_t>(k0 + v_rk) * kDsparkTcSkvS + warp * 64));
+            uint32_t b0, b1;
+            dspark_tc_ldmatrix_x2_trans(b0, b1, sV_kbase);
+            #pragma unroll
+            for (int t = 0; t < 7; ++t) {
+                uint32_t nb0, nb1;
+                dspark_tc_ldmatrix_x2_trans(nb0, nb1, sV_kbase + static_cast<uint32_t>((t + 1) * 16));
+                dev_mma_m16n8k16_bf16(o[t][0], o[t][1], o[t][2], o[t][3], a0, a1, a2, a3, b0, b1);
+                dev_mma_m16n8k16_bf16(o[t][0], o[t][1], o[t][2], o[t][3], l0, l1, l2, l3, b0, b1);
+                b0 = nb0; b1 = nb1;
+            }
+            dev_mma_m16n8k16_bf16(o[7][0], o[7][1], o[7][2], o[7][3], a0, a1, a2, a3, b0, b1);
+            dev_mma_m16n8k16_bf16(o[7][0], o[7][1], o[7][2], o[7][3], l0, l1, l2, l3, b0, b1);
+        }
+
+        if (c + 1 < nchunks) {
+            if (c + 2 < nchunks) {
+                __syncthreads();
+                issue_kv32(sKV_cur, (c + 2) * 32);
+                dev_cp_async_wait_n<1>();
+            } else {
+                dev_cp_async_wait0();
+            }
+            __syncthreads();
+        }
+    }
+
+    // 5. Coalesced epilogue staged through dead sQ (inverse tail-64 RoPE stays external)
+    const float invA = (validA && lA > 0.0f) ? (1.0f / lA) : 0.0f;
+    const float invB = (validB && lB > 0.0f) ? (1.0f / lB) : 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const int d0 = warp * 64 + t * 8 + 2 * t4;
+        if (validA) {
+            *reinterpret_cast<__nv_bfloat162*>(sQ + static_cast<size_t>(headA) * kDsparkTcSqS + d0) =
+                __floats2bfloat162_rn(o[t][0] * invA, o[t][1] * invA);
+        }
+        if (validB) {
+            *reinterpret_cast<__nv_bfloat162*>(sQ + static_cast<size_t>(headB) * kDsparkTcSqS + d0) =
+                __floats2bfloat162_rn(o[t][2] * invB, o[t][3] * invB);
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* out_row = O_local + (static_cast<size_t>(m_d) * H_local + h_base) * kHeadDim;
+    #pragma unroll
+    for (int k = tid; k < h_rem * 64; k += 256) {
+        const int rh = k >> 6;
+        const int c8 = k & 63;
+        reinterpret_cast<uint4*>(out_row + static_cast<size_t>(rh) * kHeadDim)[c8] =
+            reinterpret_cast<const uint4*>(sQ + static_cast<size_t>(rh) * kDsparkTcSqS)[c8];
+    }
 }
 
 // Pass 27C: Compact demanded rows `[b * blk + j]` (`j < n_demand`) -> `[b * n_demand + j]`
@@ -1198,13 +1605,13 @@ __global__ void rt_fork_commit_win_ring_kernel(
 // Pass 28A: Exact 0-ULP 2:1 odd-token carry commit when a multi-token fork (`fork_len > 1`)
 // commits a strict prefix (`win_fork_kv_len < fork_len`) ending at an even position `target_even`.
 __global__ void rt_fork_commit_carry_from_spec_even_kernel(
-    const float* __restrict__ spec_even_ckv,     // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    const float* __restrict__ spec_even_cscore,  // [max_slots, 3, kMaxSpecEvenSlots, 512]
-    const int32_t* __restrict__ spec_even_pos,   // [max_slots, 3, kMaxSpecEvenSlots]
+    const float* __restrict__ spec_even_ckv,     // [3, kMaxSpecEvenTotal, 512]
+    const float* __restrict__ spec_even_cscore,  // [3, kMaxSpecEvenTotal, 512]
+    const int32_t* __restrict__ spec_even_pos,   // [3, kMaxSpecEvenTotal]
     float* __restrict__ carry_ckv,               // [max_slots, 3, 512]
     float* __restrict__ carry_cscore,            // [max_slots, 3, 512]
     int32_t* __restrict__ carry_pos,             // [max_slots, 3]
-    int from_slot, int to_slot, int target_even
+    int from_slot, int to_slot, int target_even, int even_off, int even_cap
 ) {
     const int src_idx = static_cast<int>(blockIdx.x); // 0, 1, 2
     const int tid = static_cast<int>(threadIdx.x);    // 256 threads
@@ -1214,12 +1621,15 @@ __global__ void rt_fork_commit_carry_from_spec_even_kernel(
     const int src_cp = from_slot * 3 + src_idx;
     const size_t dst_base = static_cast<size_t>(dst_cp) * kHeadDim;
 
-    const int ep_base = src_cp * kMaxSpecEvenSlots;
+    const int ep_base = src_idx * kMaxSpecEvenTotal + even_off;
     int found = -1;
-    for (int e = 0; e < kMaxSpecEvenSlots; ++e) {
-        if (spec_even_pos[ep_base + e] == target_even) {
-            found = e;
-            break;
+    if (even_off >= 0 && even_cap > 0) {
+        const int lim = min(even_cap, kMaxSpecEvenTotal - even_off);
+        for (int e = 0; e < lim; ++e) {
+            if (spec_even_pos[ep_base + e] == target_even) {
+                found = e;
+                break;
+            }
         }
     }
     if (found >= 0) {

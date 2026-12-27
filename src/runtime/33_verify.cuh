@@ -774,7 +774,10 @@ bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
     int32_t* out_last_token_id,
     float* out_last_logprob,
     bool* out_numerical_fault,
-    std::string* err_out
+    std::string* err_out,
+    int32_t top_k,
+    int32_t* out_top_ids,
+    float* out_top_lps
 ) {
     using namespace ds41::bverify;
     if (out_numerical_fault) *out_numerical_fault = false;
@@ -1080,8 +1083,54 @@ bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
             }
             const float lp = finite_lp ? lp_f : std::numeric_limits<float>::quiet_NaN();
             if (out_logprobs) out_logprobs[m0 + i] = lp;
-            if (is_last_tile && i == mc - 1 && out_last_logprob) {
-                *out_last_logprob = lp;
+            if (is_last_tile && i == mc - 1) {
+                if (out_last_logprob) {
+                    *out_last_logprob = lp;
+                }
+                if (top_k > 0) {
+                    const int k_req = std::min(std::max(top_k, 1), 20);
+                    struct TopCand { int32_t id; float logit; };
+                    std::array<TopCand, 20> local_top{};
+                    for (int j = 0; j < 20; ++j) {
+                        local_top[static_cast<size_t>(j)] = {-1, -1e30f};
+                    }
+                    int32_t loc_ids[ds41::res16::kTraceTopK];
+                    float loc_logits[ds41::res16::kTraceTopK];
+                    if (extract_local_top32_logits(/*from_draft=*/false, mc - 1, loc_ids, loc_logits)) {
+                        for (int j = 0; j < k_req; ++j) {
+                            local_top[static_cast<size_t>(j)] = {loc_ids[j], loc_logits[j]};
+                        }
+                    }
+                    std::vector<TopCand> all_top(static_cast<size_t>(W) * static_cast<size_t>(k_req));
+                    if (W <= 1) {
+                        std::memcpy(all_top.data(), local_top.data(), static_cast<size_t>(k_req) * sizeof(TopCand));
+                    } else {
+                        if (!comm_.allgather_host_small(local_top.data(), all_top.data(),
+                                                        static_cast<size_t>(k_req) * sizeof(TopCand), comm_seq_++)) {
+                            try { if (err_out) *err_out = "TP4 allgather_host_small failed for top_logprobs"; } catch (...) {}
+                            return false;
+                        }
+                    }
+                    if (out_top_ids && out_top_lps) {
+                        std::sort(all_top.begin(), all_top.end(), [](const TopCand& a, const TopCand& b) {
+                            const bool av = (a.id >= 0 && std::isfinite(a.logit));
+                            const bool bv = (b.id >= 0 && std::isfinite(b.logit));
+                            if (av != bv) return av;
+                            if (a.logit != b.logit) return a.logit > b.logit;
+                            return a.id < b.id;
+                        });
+                        for (int j = 0; j < k_req; ++j) {
+                            const auto& c = all_top[static_cast<size_t>(j)];
+                            if (c.id >= 0 && mq.valid && std::isfinite(c.logit) && std::isfinite(mq.log_z)) {
+                                out_top_ids[j] = c.id;
+                                out_top_lps[j] = static_cast<float>(static_cast<double>(c.logit) - mq.log_z);
+                            } else {
+                                out_top_ids[j] = -1;
+                                out_top_lps[j] = std::numeric_limits<float>::quiet_NaN();
+                            }
+                        }
+                    }
+                }
             }
         }
     }

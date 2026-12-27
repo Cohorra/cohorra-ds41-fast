@@ -1693,7 +1693,7 @@ void k_swiglu_gate_up(
     const int wid  = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float sm_yn[BC_TILE][512];
+    alignas(16) __shared__ float sm_yn[BC_TILE][512];
     __shared__ float sm_red[BC_TILE][8];
     __shared__ float sm_inv_rms[BC_TILE];
 
@@ -1756,8 +1756,8 @@ void k_ff_down_res(
     const int lane = tid & 31;
     const int row  = static_cast<int>(blockIdx.x) * 8 + wid;
 
-    __shared__ float sm_m0[BC_TILE][512];
-    __shared__ float sm_m1[BC_TILE][512];
+    alignas(16) __shared__ float sm_m0[BC_TILE][512];
+    alignas(16) __shared__ float sm_m1[BC_TILE][512];
 
     #pragma unroll
     for (int bi = 0; bi < BC_TILE; ++bi) {
@@ -1874,7 +1874,7 @@ void k_w_out_bs_conf(
     }
 
     // CTAs 0..39: q_j[gbi, row] = bf16(gamma_mk[j] * e_mk[gbi, row] + dot(yn_out, w_out[row]) + w_out_bias[row])
-    __shared__ float sm_yn[BC_TILE][512];
+    alignas(16) __shared__ float sm_yn[BC_TILE][512];
     __shared__ float sm_red[BC_TILE][8];
     __shared__ float sm_inv_rms[BC_TILE];
 

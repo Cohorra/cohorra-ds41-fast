@@ -19,7 +19,7 @@
 //   4. Deterministic integer 4-gram hash, chain walk capped at 16 newest
 //      entries within window W, skips self-matches and zero-continuation
 //      matches, extends backward up to 64 tokens, selects longest match with
-//      latest-occurrence tie-break, and copies up to min(cap, 8) existing
+//      latest-occurrence tie-break, and copies up to min(cap, 15) existing
 //      continuation tokens strictly before committed end (no extrapolation).
 // ============================================================================
 
@@ -31,7 +31,7 @@
 namespace ds41::pld {
 
 struct PldResult {
-    static constexpr int kMaxDraft = 8;
+    static constexpr int kMaxDraft = 15;
 
     int32_t  tokens[kMaxDraft]{};
     uint8_t  count     = 0u;

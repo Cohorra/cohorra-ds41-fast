@@ -266,6 +266,22 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
     ds41_cancel_check_fn should_cancel,
     void* cancel_user
 );
+// Optional symbol: exact full-vocab BF16 top-K logprobs (top_k in 0..20)
+// for the final prompt position alongside prompt_logprobs_ex.
+ds41_status_t ds41_engine_prompt_logprobs_topk_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    int32_t top_k,
+    int32_t* out_top_token_ids,
+    float* out_top_logprobs,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+);
 // Multimodal VL submission (delegates directly to ds41_engine_submit when num_images == 0).
 ds41_status_t ds41_engine_submit_vl(
     ds41_engine_t* engine,

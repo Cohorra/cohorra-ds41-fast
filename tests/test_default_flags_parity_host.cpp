@@ -174,7 +174,11 @@ int main() {
         "DS41_C1_PLD_STOCHASTIC",
         "DS41_C1_PLD_MIN_MATCH",
         "DS41_C1_PLD_MIN_TOKENS",
+        "DS41_C1_PLD_MAX_K",
         "DS41_C1_SPEC_STATS",
+        "DS41_GB10_DISPLAY_CARVEOUT",
+        "DS41_GRAPH_FREE_FLOOR_MIB",
+        "DS41_GRAPH_MIN_KEEP",
         "DS41_LMHEAD_PDL",
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
@@ -428,10 +432,21 @@ int main() {
     setenv("DS41_GRAPH_NODE_PRIO", "", 1);
     assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     setenv("DS41_MHC_SHARDED", "0", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kOff);
     assert(ds41::mhc_sharded::env_mhc_sharded() == false);
+    setenv("DS41_MHC_SHARDED", "1", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kBoth);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     setenv("DS41_MHC_SHARDED", "2", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kAttnOnly);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == true);
+    setenv("DS41_MHC_SHARDED", "3", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kFfnOnly);
     assert(ds41::mhc_sharded::env_mhc_sharded() == false);
+    setenv("DS41_MHC_SHARDED", "4", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kOff);
     setenv("DS41_MHC_SHARDED", "", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded_mode() == ds41::mhc_sharded::MhcShardMode::kAttnOnly);
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
     // v0.7.9 off switches: DS41_L2PF_WINDOWS=0 and DS41_ATTN_WINDOW_L2PF=0 restore v0.7.8.

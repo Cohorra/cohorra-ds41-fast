@@ -123,8 +123,8 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         } // !was_cancelled
     }
 
-    // Numerical faults may come from state adopted from a parked donor; drop the donor so a retry
-    // prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
+    // Numerical faults may come from state adopted from a parked donor; drop the donor and every parked
+    // slot that shares pages with it, so a retry prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
     const bool numerical_fault =
         it->second.faulted() && it->second.fault != ds41::numeric_guard::Fault::kGrammar;
     const int32_t suspect_donor =
@@ -152,9 +152,13 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         }
     }
     if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
+    engine->record_completed_prefix_locked(id, it->second);
     engine->reqs.erase(it);
-    if (suspect_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_donor)) return DS41_ERR_INTERNAL;
-    if (suspect_live_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_live_donor)) return DS41_ERR_INTERNAL;
+    for (const int32_t donor : {suspect_donor, suspect_live_donor}) {
+        for (const int32_t s : engine->parked_mgr.lineage(donor)) { // empty if the first donor's walk got it
+            if (!evict_parked_slot_lockstep_locked(engine, s)) return DS41_ERR_INTERNAL;
+        }
+    }
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
         if (fp) {
             fp->finish_req_ms += StepProfileStats::ms_since(t_fin0);
@@ -290,7 +294,11 @@ inline ds41_status_t emit_first_token_locked(
     if (!r.spec_state.local_tage_ras && engine->tage_ras) {
         if (!shared_predictor_primed) {
             engine->tage_ras->reset_slot(r.slot_id);
-            engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
+            const auto win = ds41::first_token::prompt_learn_window(
+                r.prompt.data(), r.prompt.size(), ds41::first_token::env_prompt_learn_last64k());
+            if (win.len > 0u) {
+                engine->tage_ras->on_tokens_committed(r.slot_id, win.data, win.len);
+            }
         }
         engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
     }
@@ -312,7 +320,8 @@ inline void learn_first_tokens_locked(ds41_engine_t* engine, const std::vector<u
     for (uint64_t id : req_ids) {
         const auto it = engine->reqs.find(id);
         if (it == engine->reqs.end() || it->second.unlearned_first_token < 0) continue;
-        it->second.learn_first_token(std::exchange(it->second.unlearned_first_token, -1));
+        const int32_t tok = std::exchange(it->second.unlearned_first_token, -1);
+        it->second.learn_first_token(tok);
     }
 }
 
@@ -602,9 +611,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return prefill_unfinished(r) && !r.inflight_hold.active();
     };
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
+    // The kernels of an image chunk depend on its borders, so a prompt with images keeps full chunks.
+    auto even_rows_of = [&](const ActiveReq& r) noexcept -> int32_t {
+        return r.has_vision ? 0 : engine->prefill_even_rows;
+    };
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
-        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial};
+        const bool req_allow_tb = !(r.has_vision || !r.images.empty());
+        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial,
+                                    even_rows_of(r), req_allow_tb};
         if (!engine->prefix_inflight_share_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
@@ -630,27 +645,35 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             ds41::PrefillFairness fairness = engine->prefill_fairness; // a look ahead, not a turn
             const auto plan = ds41::plan_interleaved_prefill(
-                q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &fairness, engine->prefill_order);
+                q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &fairness, engine->prefill_order,
+                engine->prefill_tail_balance);
             if (plan.empty() || plan[0].is_short) return {};
             ensure_slice_ced();
             const auto& r = engine->reqs.at(plan[0].request_id);
             const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
-            const int rows = r.resume_first_chunk > 0 ? std::min(plan[0].chunk_tokens, r.resume_first_chunk)
-                                                      : plan[0].chunk_tokens;
+            const int rows = r.resume_first_chunk > 0
+                ? std::min(std::min(left, engine->max_prefill_chunk), r.resume_first_chunk)
+                : plan[0].chunk_tokens;
             return {rows, r.prefill_done == 0, rows == left, left - rows, slice_ced_active, slice_ced_exact_trim};
         }
         int longest = 0;
         bool first = false;
+        bool longest_allow_tb = true;
         for (const auto& [id, r] : engine->reqs) {
             const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
             if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample || left <= 0) continue;
             if (r.inflight_hold.active()) continue; // not in the prefill queue
             if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
-            if (left > longest) { longest = left; first = r.prefill_done == 0; }
+            if (left > longest) {
+                longest = left;
+                first = r.prefill_done == 0;
+                longest_allow_tb = !(r.has_vision || !r.images.empty());
+            }
         }
         if (longest <= 0) return {};
         ensure_slice_ced();
-        const int rows = std::min(longest, engine->max_prefill_chunk);
+        const int rows = ds41::balanced_long_prefill_chunk(
+            longest, engine->max_prefill_chunk, engine->prefill_tail_balance && longest_allow_tb);
         return {rows, first, rows == longest, longest - rows, slice_ced_active, slice_ced_exact_trim};
     };
     auto prompt_ms = [&](uint64_t id) {
@@ -699,7 +722,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
     auto pf_plan = ds41::plan_interleaved_prefill(
         pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness,
-        engine->prefill_order);
+        engine->prefill_order, engine->prefill_tail_balance);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     // Dual-model GLP isolation: never pack stock (glp=0) and steered (glp=1) prefill slices into one batch.
     std::vector<uint8_t> pf_glp_class;
@@ -963,11 +986,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool was_resume_first = (r.resume_first_chunk > 0);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
             if (r.resume_first_chunk > 0) {
-                // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
-                // later chunks are identical to a cold prefill's (see plan_cone). Retain
-                // r.resume_first_chunk until dispatch commits so a recoverable staging OOM never
-                // discards the cold-chunk replay boundary.
-                chunk_sel = std::min(chunk_sel, r.resume_first_chunk);
+                // DS41_PREFIX_RESUME: the first replay/continuation chunk stops on the exact planned
+                // boundary so all later chunks match the cold run (never clipped by tail_balance).
+                // Retain r.resume_first_chunk until dispatch commits so a recoverable staging OOM
+                // never discards the cold-chunk replay boundary.
+                const int rem = static_cast<int>(r.prompt.size()) - r.prefill_done;
+                chunk_sel = std::min(std::min(rem, engine->max_prefill_chunk), r.resume_first_chunk);
             }
             const int chunk = chunk_sel;
             if (chunk <= 0) continue;
@@ -1254,7 +1278,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
                 const int32_t next_max_chunk =
                     ds41::effective_prefill_chunk_cap(engine->max_prefill_chunk, sl.is_short);
-                const int next_chunk = std::min(rem_after, next_max_chunk);
+                const bool next_req_tb =
+                    !sl.is_short && engine->prefill_tail_balance && !(r.has_vision || !r.images.empty());
+                const int next_chunk = next_req_tb
+                    ? ds41::balanced_long_prefill_chunk(rem_after, next_max_chunk, true)
+                    : ds41::next_long_chunk(rem_after, next_max_chunk, sl.is_short ? 0 : even_rows_of(r));
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
@@ -2143,8 +2171,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             std::vector<int32_t> copy_tokens;
             std::vector<int32_t> sam_chain_tokens; // Pass 11A/15M: read-only SAM suffix chained after DSpark
             ds41::spec_mem::ProposalResult spec_mem_prop{}; // Pass 16B: for post-verify feedback
-            // Pass 15M: Exact per-depth Stochastic SAM proposal spec (TVD = 0 at T > 0!)
-            ds41::stoch_sam::SamProposalSpec sam_specs[ds41::runtime::kMaxSpecK]{};
+            // Exact per-depth Stochastic SAM proposal spec (up to kMaxTotalSpecK = 32, TVD = 0!)
+            ds41::stoch_sam::SamProposalSpec sam_specs[ds41::kv_layout::kMaxTotalSpecK]{};
             // Pass 19C: Per-depth causal entropy bucket + multi-depth q_mix metadata
             uint8_t  p19c_h_bucket[ds41::runtime::kMaxSpecK]{};
             int32_t  p19c_sam_order[ds41::runtime::kMaxSpecK]{};
@@ -2155,6 +2183,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             float    draft_survival[ds41::runtime::kMaxSpecK]{};
             int32_t  draft_survival_n = 0;
             int32_t  copy_match_len   = 0;
+            int32_t  grammar_forced_len = 0;
 
             int32_t draft_token_at(int j, const std::vector<int32_t>& draft_toks, int max_k_n) const noexcept {
                 if (draft_source == ds41::c1::DraftSource::PLD) {
@@ -2193,16 +2222,34 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->spec_verify_policy,
             engine->tp4_runtime.c1_pipeline() != nullptr
         };
+        const bool c1_ctrl_elig =
+            (pre_partition_elig_count == 1) &&
+            ds41::c1::is_c1_controller_eligible(c1_elig_in);
         const bool c1_adapt_depth_step =
-            engine->c1_adapt_cfg.adapt_depth &&
-            (pre_partition_elig_count == 1) &&
-            ds41::c1::is_c1_controller_eligible(c1_elig_in);
+            engine->c1_adapt_cfg.adapt_depth && c1_ctrl_elig;
         const bool c1_pld_step =
-            engine->c1_adapt_cfg.pld_enabled &&
-            (pre_partition_elig_count == 1) &&
-            ds41::c1::is_c1_controller_eligible(c1_elig_in);
+            engine->c1_adapt_cfg.pld_enabled && c1_ctrl_elig;
+        bool c1_wide15_step = false;
+        if (c1_ctrl_elig && elig_ids.size() == 1u) {
+            const auto& r0_w15 = engine->reqs.at(elig_ids[0]);
+            const bool pld_samp_w15 = ds41::c1::is_pld_sampler_eligible(
+                binv_exact, engine->spec_verify_policy, engine->c1_adapt_cfg.pld_stochastic,
+                r0_w15.params.temperature, r0_w15.params.top_p, r0_w15.params.top_k);
+            const ds41::SampleParams sp0_w15{
+                r0_w15.params.seed, r0_w15.params.temperature, r0_w15.params.top_p, r0_w15.params.top_k};
+            const bool slot_bv_w15 =
+                !r0_w15.grammar.active() && !use_spec_eagle3 && use_spec_dspark &&
+                engine->spec_gcouple > 0.0 &&
+                ds41::bverify::can_use_exact_verify(step_verify_mode, sp0_w15);
+            c1_wide15_step = ds41::c1_wide15::is_wide15_eligible(
+                engine->c1_wide15_cfg, c1_ctrl_elig, pre_partition_elig_count,
+                pld_samp_w15, slot_bv_w15);
+        }
+        const ds41::c1::TreeCostV2Config eff_c1_cost = c1_wide15_step
+            ? ds41::c1_wide15::make_k8_unlocked_cost(engine->c1_tree_cost_v2, engine->c1_wide15_cfg)
+            : engine->c1_tree_cost_v2;
         double c1_kv_delta_ms = 0.0;
-        if ((c1_adapt_depth_step || c1_pld_step) && elig_ids.size() == 1u) {
+        if ((c1_adapt_depth_step || c1_pld_step || c1_wide15_step) && elig_ids.size() == 1u) {
             const auto& r0_c1 = engine->reqs.at(elig_ids[0]);
             const int64_t f0 = r0_c1.spec_state.static_cost.floor_us(0);
             const int64_t fp = r0_c1.spec_state.static_cost.floor_us(r0_c1.next_pos);
@@ -2232,7 +2279,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 std::max<int>(0, engine->tp4_runtime.logits_buf_rows())
             });
             const int adapt_k = req.c1_adapt_state.select_neural_width(
-                engine->c1_adapt_cfg, engine->c1_tree_cost_v2,
+                engine->c1_adapt_cfg, eff_c1_cost,
                 base_spec_k_cap, hard_cap0, c1_kv_delta_ms,
                 req.spec_state.static_cost.draft_per_k_ms);
             slot_k_caps[0] = adapt_k;
@@ -2300,7 +2347,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const bool adapt_wide_step =
             adapt_step && adapt_cfg.dspark_c8_adapt_blk && active_decode >= adapt::kWideMinBatch;
         const bool adapt_narrow_step =
-            adapt_step && adapt_cfg.dspark_c2_adapt_k7 && active_decode < adapt::kWideMinBatch;
+            adapt_step && adapt_cfg.dspark_c2_adapt_k7 &&
+            active_decode < adapt::kWideMinBatch;
         const bool adapt_depth_step = adapt_wide_step || adapt_narrow_step;
         int step_c16_blk = engine->dspark_c16_blk;
         if (adapt_depth_step) {
@@ -2509,27 +2557,82 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.params.temperature, r.params.top_p, r.params.top_k);
                 if (pld_sampler_ok) {
                     pld_c1_attempted = true;
-                    const int pld_cap = std::min<int>({
-                        k_slot,
+                    const int pld_room = std::min<int>({
                         max_k_pos,
                         max_k_gen,
+                        c1_wide15_step ? engine->c1_wide15_cfg.max_total_k : ds41::c1::C1AdaptConfig::kHardMaxK,
                         ds41::pld::PldResult::kMaxDraft,
                         std::max<int>(0, draft_room)
                     });
+                    int pld_cap = std::min(k_slot, pld_room);
                     if (pld_cap > 0) {
                         const auto t_pld0 = engine->c1_adapt_cfg.spec_stats
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
-                        const ds41::pld::PldResult pld_res = r.pld_index->propose(pld_cap);
-                        const double pld_us = engine->c1_adapt_cfg.spec_stats
-                            ? std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t_pld0).count()
-                            : 0.0;
-                        const auto pld_sel = r.c1_adapt_state.select_pld_draft(
-                            pld_res, pld_cap, engine->c1_adapt_cfg, engine->c1_tree_cost_v2,
-                            c1_kv_delta_ms, r.spec_state.static_cost.draft_ms(pld_cap));
-                        if (engine->c1_adapt_cfg.spec_stats) {
-                            engine->c1_spec_stats.record_pld_lookup(pld_sel, pld_us);
+                        ds41::pld::PldResult pld_res{};
+                        ds41::c1::PldSelection pld_sel{};
+                        if (c1_wide15_step) {
+                            pld_res = r.pld_index->propose(pld_room);
+                            const int wide_target = ds41::c1_wide15::wide_pld_target(
+                                pld_res, pld_cap, r.c1_adapt_state, engine->c1_wide15_cfg, pld_room);
+                            pld_sel = ds41::c1_wide15::select_wide_pld_draft(
+                                pld_res, pld_cap, wide_target, r.c1_adapt_state,
+                                engine->c1_adapt_cfg, eff_c1_cost, engine->c1_wide15_cfg,
+                                c1_kv_delta_ms, r.spec_state.static_cost.draft_ms(pld_cap));
+                            // B+1: Strictly B == 1 structural template / numeric-delta suffix fallback
+                            // (opt-in DS41_C1_TEMPLATE_DRAFT=1, 0-ULP lossless, 100% per-request BINV=1).
+                            if (ds41::c1_template::is_template_draft_eligible(
+                                    engine->c1_template_draft_cfg, c1_wide15_step)) {
+                                const bool try_tmpl =
+                                    (!pld_sel.use_pld || pld_sel.chosen_k < 4) ||
+                                    (pld_res.distance >= static_cast<uint32_t>(ds41::c1_template::kMinStride) &&
+                                     pld_res.distance <= static_cast<uint32_t>(ds41::c1_template::kMaxStride));
+                                if (try_tmpl) {
+                                    const auto tmpl_res = engine->c1_template_drafter.propose(*r.pld_index, pld_room);
+                                    const bool replace_stale_stride =
+                                        tmpl_res.has_numeric_delta &&
+                                        pld_res.distance >= static_cast<uint32_t>(ds41::c1_template::kMinStride) &&
+                                        tmpl_res.pld.distance == pld_res.distance &&
+                                        tmpl_res.pld.count > 0u;
+                                    if (tmpl_res.pld.count > 0u &&
+                                        (!pld_sel.use_pld || pld_sel.chosen_k < 4 || replace_stale_stride)) {
+                                        const int tmpl_target = ds41::c1_wide15::wide_pld_target(
+                                            tmpl_res.pld, pld_cap, r.c1_adapt_state, engine->c1_wide15_cfg, pld_room);
+                                        const auto tmpl_sel = ds41::c1_wide15::select_wide_pld_draft(
+                                            tmpl_res.pld, pld_cap, tmpl_target, r.c1_adapt_state,
+                                            engine->c1_adapt_cfg, eff_c1_cost, engine->c1_wide15_cfg,
+                                            c1_kv_delta_ms, r.spec_state.static_cost.draft_ms(pld_cap));
+                                        if (tmpl_sel.use_pld && tmpl_sel.chosen_k > 0 &&
+                                            (!pld_sel.use_pld || replace_stale_stride ||
+                                             tmpl_sel.chosen_k > pld_sel.chosen_k)) {
+                                            pld_res = tmpl_res.pld;
+                                            pld_sel = tmpl_sel;
+                                        }
+                                    }
+                                }
+                            }
+                            const double pld_us = engine->c1_adapt_cfg.spec_stats
+                                ? std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() - t_pld0).count()
+                                : 0.0;
+                            if (engine->c1_adapt_cfg.spec_stats) {
+                                engine->c1_spec_stats.record_pld_lookup(pld_sel, pld_us);
+                            }
+                        } else {
+                            pld_res = r.pld_index->propose(
+                                std::min(pld_room, std::max(pld_cap, engine->c1_adapt_cfg.pld_max_k)));
+                            pld_cap = r.c1_adapt_state.long_copy_target(pld_res, pld_cap, engine->c1_adapt_cfg);
+                            pld_res.count = static_cast<uint8_t>(std::min<int>(pld_res.count, pld_cap));
+                            const double pld_us = engine->c1_adapt_cfg.spec_stats
+                                ? std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() - t_pld0).count()
+                                : 0.0;
+                            pld_sel = r.c1_adapt_state.select_pld_draft(
+                                pld_res, pld_cap, engine->c1_adapt_cfg, engine->c1_tree_cost_v2,
+                                c1_kv_delta_ms, r.spec_state.static_cost.draft_ms(pld_cap));
+                            if (engine->c1_adapt_cfg.spec_stats) {
+                                engine->c1_spec_stats.record_pld_lookup(pld_sel, pld_us);
+                            }
                         }
                         if (pld_sel.use_pld && pld_sel.chosen_k > 0) {
                             sds.draft_source     = ds41::c1::DraftSource::PLD;
@@ -2615,7 +2718,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             // Pass 16B / 15M / 19A: Query PersistentSpecMemory BEFORE neural drafter (disabled on exact BV in BINV=1!)
-            if (k_slot > 0 && !sds.used_copy_draft && allow_spec_mem_slot &&
+            if (k_slot > 0 && !sds.used_copy_draft && allow_spec_mem_slot && !engine->spec_mem_tail_only &&
                 (r.params.temperature <= 0.0f || allow_stoch_sam_slot)) {
                 int32_t sm_tail[ds41::spec_mem::kMaxOrder]{};
                 size_t sm_tail_len = 0u;
@@ -2733,6 +2836,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            // Deterministic Grammar/JSON Forced-Chain Pre-DSpark Fast-Forward!
+            // Any position with |Allowed(j)| == 1 has P_target(f_j | mask_j) == 1.0 identically (0-ULP, TVD=0).
+            if (k_slot > 0 && !sds.used_copy_draft && r.grammar.active()) {
+                const int forced_cap = std::min<int>({
+                    ds41::kv_layout::kMaxTotalSpecK,
+                    max_k_pos,
+                    max_k_gen,
+                    std::max<int>(0, draft_room)
+                });
+                if (forced_cap >= 2) {
+                    int32_t forced_buf[ds41::kv_layout::kMaxTotalSpecK]{};
+                    const int n_forced = r.grammar.extract_forced_chain(forced_buf, forced_cap, ds41::kVocabSize);
+                    if (n_forced >= 2) {
+                        sds.draft_source       = ds41::c1::DraftSource::LegacyCopy;
+                        sds.used_copy_draft    = true;
+                        sds.k_slot             = n_forced;
+                        sds.grammar_forced_len = n_forced;
+                        sds.copy_tokens.assign(forced_buf, forced_buf + n_forced);
+                    }
+                }
+            }
+
             if (sds.k_slot > 0 && !sds.used_copy_draft) {
                 if (use_spec_eagle3 || use_spec_dspark) {
                     ds41::SampleParams sp_req = sp_req_base;
@@ -2843,8 +2968,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool b2_step = c1_t1 && engine->tp4_runtime.b2_adapter_active() &&
                 !engine->tp4_runtime.has_causal_refiner();
             const bool budget_step = policy.use_budget(b2_step, engine->c1_tree_min_k);
-            int b2_k_limit = budget_step ? engine->reqs.at(dec_slots[0].req_id).b2_budget.limit()
-                                         : ds41::runtime::kMaxSpecK;
+            int b2_k_limit = budget_step
+                ? engine->reqs.at(dec_slots[0].req_id).b2_budget.limit()
+                : (c1_wide15_step ? engine->c1_wide15_cfg.max_total_k : ds41::runtime::kMaxSpecK);
             const bool tree_v2_plant_obs =
                 engine->c1_tree_cost_v2.enabled && engine->c1_tree_cost_v2.plant_id &&
                 !binv_exact && (dec_slots.size() == 1u);
@@ -2980,6 +3106,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t           planned_fork0_cont_depth = -1;
             int32_t           planned_fork0_cont_alt   = -1;
             int32_t           planned_fork0_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
+            double            c1_oco_p1_saved[ds41::runtime::kMaxSpecK]{};
+            int32_t           c1_oco_p1_saved_n = 0;
 
             if (!neural_slot_ids.empty()) {
                 const int B_sp = static_cast<int>(neural_slot_ids.size());
@@ -3631,6 +3759,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         oco_p1, oco_p2, use_third ? oco_p3 : fork_p3,
                         oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
                 }
+                c1_oco_p1_saved_n = std::min<int32_t>(k_neural_c1, ds41::runtime::kMaxSpecK);
+                for (int32_t j = 0; j < c1_oco_p1_saved_n; ++j) {
+                    c1_oco_p1_saved[j] = oco_p1[j];
+                }
                 // Pass 28B Mode A: Free read-only corpus suffix tail extension (K=5 -> 6..7 inside M <= 8),
                 // priced honestly inside `plan_ytree` against F=1..4 neural forks & Y-continuations!
                 int32_t k_tree_avail = k_neural_c1;
@@ -3833,14 +3965,22 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     // Default: do not refill with unpriced SAM rows on prose chains.
                     // Opt-in DS41_C1_ROUTING_SAM_CHAIN=1 unlocks free SAM rows only when
                     // no neural pruning occurred and tail reach >= 0.22 break-even.
+                    // Opt-in DS41_C1_WIDE_DRAFT_15=1 unlocks calibrated wide tail up to max_total_k (15)
+                    // strictly on fork-free unpruned chains with tail_reach >= min_tail_reach.
                     double tail_reach = 1.0;
                     for (int j = 0; j < btree.K && j < k_neural_c1; ++j) {
                         const double pj = std::isfinite(plan_p1[j]) ? std::clamp(plan_p1[j], 0.0, 1.0) : 0.0;
                         tail_reach *= pj;
                     }
-                    b2_k_limit = std::min(b2_k_limit, ds41::routing::sam_chain_k_limit(
-                        btree.K, k_neural_c1, m_max, btree.total_fork_rows,
-                        ds41::routing::routing_sam_chain_enabled(), tail_reach));
+                    if (c1_wide15_step && !budget_step &&
+                        btree.K == std::min(k_neural_c1, m_max - 1) && btree.total_fork_rows == 0 &&
+                        tail_reach >= engine->c1_wide15_cfg.min_tail_reach) {
+                        b2_k_limit = std::min(b2_k_limit, engine->c1_wide15_cfg.max_total_k);
+                    } else {
+                        b2_k_limit = std::min(b2_k_limit, ds41::routing::sam_chain_k_limit(
+                            btree.K, k_neural_c1, m_max, btree.total_fork_rows,
+                            ds41::routing::routing_sam_chain_enabled(), tail_reach));
+                    }
                 } else if (budget_step) {
                     // Reserve selected siblings/continuations against later SAM growth.
                     b2_k_limit = std::min(b2_k_limit, m_max - 1 - btree.total_fork_rows);
@@ -3900,11 +4040,22 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             oco_p1, k_neural_c1,
                             static_cast<double>(btree.expected_emit),
                             static_cast<double>(btree.expected_ms),
-                            engine->c1_tree_cost_v2, c1_kv_delta_ms, pt8,
+                            eff_c1_cost, c1_kv_delta_ms, pt8,
                             r0_mut.c1_adapt_state.m9_tested, &k8_emit, &k8_ms)) {
                         dec_slots[0].k_slot = 8;
                         dec_slots[0].c1_k8_linear_selected = true;
-                        b2_k_limit = std::max(b2_k_limit, 8);
+                        if (c1_wide15_step && !budget_step) {
+                            double k8_reach = 1.0;
+                            for (int j = 0; j < 8; ++j) {
+                                const double pj = std::isfinite(oco_p1[j]) ? std::clamp(oco_p1[j], 0.0, 1.0) : 0.0;
+                                k8_reach *= pj;
+                            }
+                            b2_k_limit = (k8_reach >= engine->c1_wide15_cfg.min_tail_reach)
+                                ? std::min(b2_k_limit_pre_tree, engine->c1_wide15_cfg.max_total_k)
+                                : std::max(b2_k_limit, 8);
+                        } else {
+                            b2_k_limit = std::max(b2_k_limit, 8);
+                        }
                         c1_corpus_tail_planned.clear();
                         planned_num_forks = 0;
                         c1_dink_plan.k_star = 8;
@@ -3959,7 +4110,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->c1_tree_cost_v2.closed_loop && use_gumbel_top8_step && fork_top2_ready &&
                         !dec_slots[0].use_block_verify && k_orig <= ds41::c1::OptTreePlan::kMaxK) {
                         const auto& r0_o = engine->reqs.at(dec_slots[0].req_id);
-                        const auto& cost = engine->c1_tree_cost_v2;
+                        const auto& cost = eff_c1_cost;
                         const double* pt = (cost.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr;
                         const auto& st_cost = r0_o.spec_state.static_cost;
                         const int64_t f0 = st_cost.floor_us(0);
@@ -4024,7 +4175,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         const double* pt = (engine->c1_tree_cost_v2.enabled && engine->c1_tree_cost_v2.plant_id && !binv_exact)
                             ? engine->c1_tree_plant_id.t_ms : nullptr;
                         k_star = ds41::c1::select_verify_k_linear(
-                            k_orig, draft_confs.data() + base_off, engine->c1_tree_cost_v2,
+                            k_orig, draft_confs.data() + base_off, eff_c1_cost,
                             c1_kv_delta_ms, pt, r0_g.c1_adapt_state.m9_tested,
                             engine->c1_adapt_cfg.adapt_max_k);
                         if (k_star == 8) dec_slots[0].c1_k8_linear_selected = true;
@@ -4040,7 +4191,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             tree_v2_planned_fork_rows = 0;
                             tree_v2_pred_emit         = 1.0;
                             tree_v2_planned_ms        = static_cast<double>(
-                                engine->c1_tree_cost_v2.step_us(tree_v2_planned_k, 0, 0, tree_v2_kv_delta_us, 0, pt)) * 0.001;
+                                eff_c1_cost.step_us(tree_v2_planned_k, 0, 0, tree_v2_kv_delta_us, 0, pt)) * 0.001;
                         }
                     } else if (engine->c1_tree_cost_v2.enabled) {
                         const auto& st_cost = engine->reqs.at(dec_slots[0].req_id).spec_state.static_cost;
@@ -4112,10 +4263,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             surv.resize(static_cast<size_t>(sds.k_slot));
                             float cum = 1.0f;
                             for (int j = 0; j < sds.k_slot; ++j) {
-                                cum *= ds41::profiled_budget::accept_probability(
+                                const float p_raw = ds41::profiled_budget::accept_probability(
                                     pi_usable ? pi1_buf[j] : -1.0f,
                                     slot_has_conf ? draft_confs[base_off + static_cast<size_t>(j)] : -1.0f,
                                     temp, j);
+                                cum *= p_raw;
                                 surv[static_cast<size_t>(j)] = cum;
                             }
                         } else if (use_clairvoyant_slot) {
@@ -4307,6 +4459,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     ds41::GlobalScoredPrefixBudget::should_allow_post_dspark_sam_chain(
                         static_cast<int>(engine->reqs.size()), engine->sam_chain_max_b);
                 std::vector<int> sam_slot_lead_caps(dec_slots.size(), ds41::runtime::kMaxSpecK);
+                if (c1_wide15_step && dec_slots.size() == 1u &&
+                    !dec_slots[0].use_block_verify && !budget_step && planned_num_forks == 0) {
+                    sam_slot_lead_caps[0] = engine->c1_wide15_cfg.max_total_k;
+                }
                 if (dec_slots.size() >= 2u && engine->b18_policy > 0) {
                     const int b18_cap = ds41::conc_unify::resolve_conc_b18_row_cap(
                         static_cast<int>(dec_slots.size()), engine->conc_unify_cfg.conc_unify,
@@ -4497,18 +4653,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (!engine->sam_chain_enabled || engine->sam_chain_max <= 0 || !conc_ok_slot) continue;
                     const int max_k_pos = std::max(0, (max_model_len - 1) - r.next_pos);
                     const int max_k_gen = std::max(0, r.params.max_tokens - r.generated - 1);
-                    const int lead_cap = (is_stoch_sam && binv_exact)
-                        ? ds41::runtime::kMaxSpecK
-                        : sam_slot_lead_caps[sds_idx];
+                    const bool wide_tail_slot =
+                        c1_wide15_step &&
+                        (dec_slots.size() == 1u) &&
+                        (sds_idx == 0u) &&
+                        !sds.use_block_verify &&
+                        !budget_step &&
+                        (planned_num_forks == 0);
+                    const int slot_cap_hi = wide_tail_slot
+                        ? engine->c1_wide15_cfg.max_total_k
+                        : ds41::runtime::kMaxSpecK;
+                    const int lead_cap = wide_tail_slot
+                        ? slot_cap_hi
+                        : ((is_stoch_sam && binv_exact)
+                            ? ds41::runtime::kMaxSpecK
+                            : sam_slot_lead_caps[sds_idx]);
                     const int slot_k_limit = std::min(
                         lead_cap,
-                        std::min(ds41::runtime::kMaxSpecK, std::min(max_k_pos, max_k_gen)));
+                        std::min(slot_cap_hi, std::min(max_k_pos, max_k_gen)));
                     const int slot_room = std::max(0, std::min(slot_k_limit, b2_k_limit) - sds.k_neural);
                     const int eff_batch_limit = (is_stoch_sam && binv_exact)
                         ? std::min(verify_limit, engine->tp4_runtime.logits_buf_rows())
                         : batch_row_limit;
                     const int batch_room = std::max(0, eff_batch_limit - cur_batch_rows);
-                    const int room = std::min(engine->sam_chain_max, std::min(slot_room, batch_room));
+                    const int eff_chain_max = wide_tail_slot
+                        ? std::max(engine->sam_chain_max, slot_cap_hi - sds.k_neural)
+                        : engine->sam_chain_max;
+                    const int room = std::min(eff_chain_max, std::min(slot_room, batch_room));
                     const bool has_c1_corpus_tail = (sds_idx == 0u && !c1_corpus_tail_planned.empty());
                     const bool corpus_mode_a_avail =
                         engine->corpus_suffix_cfg.enabled &&
@@ -4542,6 +4713,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         r.spec_state.local_tage_ras ? r.spec_state.local_tage_ras.get() : engine->tage_ras.get();
                     const int32_t slot_tr_id = r.spec_state.local_tage_ras ? 0 : sds.slot_id;
                     std::vector<int32_t> chain_toks;
+                    int tail_match_len = 0;
                     bool used_corpus_tail = false;
                     if (room >= engine->copy_draft_min_len && !(routing_step && has_c1_corpus_tail)) {
                         if (r.pld_index) {
@@ -4549,12 +4721,50 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 query_tail.data(), query_tail.size(), room);
                             if (static_cast<int>(tail_pld.count) >= engine->copy_draft_min_len) {
                                 chain_toks.assign(tail_pld.tokens, tail_pld.tokens + tail_pld.count);
+                                tail_match_len = static_cast<int>(tail_pld.match_len);
+                            }
+                            if (wide_tail_slot &&
+                                ds41::c1_template::is_template_draft_eligible(
+                                    engine->c1_template_draft_cfg, c1_wide15_step)) {
+                                // tail_pld.distance is measured from committed `end - 1` (before sds.k_neural drafts),
+                                // whereas tmpl_tail.pld.distance is measured from the extended frontier `end - 1 + k_neural`.
+                                const uint32_t tail_eff_dist = (tail_pld.count > 0u)
+                                    ? (tail_pld.distance + static_cast<uint32_t>(sds.k_neural)) : 0u;
+                                const bool try_tmpl_tail =
+                                    (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) ||
+                                    (tail_eff_dist >= static_cast<uint32_t>(ds41::c1_template::kMinStride) &&
+                                     tail_eff_dist <= static_cast<uint32_t>(ds41::c1_template::kMaxStride));
+                                if (try_tmpl_tail) {
+                                    const int32_t* d_ptr =
+                                        draft_toks.data() + static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
+                                    const auto tmpl_tail = engine->c1_template_drafter.propose_for_tail(
+                                        *r.pld_index, d_ptr, sds.k_neural, room);
+                                    const bool replace_stale_tail =
+                                        tmpl_tail.has_numeric_delta &&
+                                        tail_eff_dist >= static_cast<uint32_t>(ds41::c1_template::kMinStride) &&
+                                        tmpl_tail.pld.distance > 0u &&
+                                        (tmpl_tail.pld.distance == tail_eff_dist ||
+                                         (tail_eff_dist % tmpl_tail.pld.distance) == 0u) &&
+                                        static_cast<int>(tmpl_tail.pld.count) >= engine->copy_draft_min_len;
+                                    if (static_cast<int>(tmpl_tail.pld.count) >= engine->copy_draft_min_len &&
+                                        (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len ||
+                                         replace_stale_tail)) {
+                                        chain_toks.assign(tmpl_tail.pld.tokens, tmpl_tail.pld.tokens + tmpl_tail.pld.count);
+                                        tail_match_len = static_cast<int>(tmpl_tail.pld.match_len);
+                                    }
+                                }
                             }
                         } else {
                             chain_toks = r.copy_drafter.propose_copy(query_tail, room);
+                            if (static_cast<int>(chain_toks.size()) >= engine->copy_draft_min_len) {
+                                tail_match_len = 6;
+                            }
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
                             chain_toks = r.sam.extend_chain(query_tail, room);
+                            if (static_cast<int>(chain_toks.size()) >= engine->copy_draft_min_len) {
+                                tail_match_len = 4;
+                            }
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && allow_sm_chain) {
                             const size_t sm_take = std::min<size_t>(query_tail.size(), static_cast<size_t>(ds41::spec_mem::kMaxOrder));
@@ -4565,6 +4775,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 (cprop.length > 0 && static_cast<int32_t>(cprop.matched_order[0]) >= engine->stoch_sam_cfg.point_mass_min_order);
                             if (cprop.length >= engine->copy_draft_min_len && cprop.confidence >= 0.65f && cpm_ok) {
                                 chain_toks.assign(cprop.tokens, cprop.tokens + cprop.length);
+                                tail_match_len = static_cast<int>(cprop.matched_order[0]);
                             }
                         }
                         // Pass 15P / 19A: Grace L3 TAGE + Structural-RAS Mode B (per-request isolated in BINV=1!)
@@ -4575,6 +4786,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 slot_tr_id, d_ptr, sds.k_neural, room, r.params.temperature);
                             if (tr_chain.length >= engine->copy_draft_min_len) {
                                 chain_toks.assign(tr_chain.tokens, tr_chain.tokens + tr_chain.length);
+                                tail_match_len = (tr_chain.from_ras[0] != 0u)
+                                    ? 8 : static_cast<int>(tr_chain.provider_len[0]);
                             }
                         }
                     }
@@ -4609,23 +4822,106 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             }
                         }
                     }
+                    if (wide_tail_slot && !used_corpus_tail &&
+                        static_cast<int>(chain_toks.size()) >= engine->copy_draft_min_len) {
+                        const int tail_avail = std::min<int>(static_cast<int>(chain_toks.size()), room);
+                        double e_neural = 1.0;
+                        double s_neural = 1.0;
+                        const size_t base_off =
+                            static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
+                        const bool has_dc =
+                            (base_off + static_cast<size_t>(sds.k_neural) <= draft_confs.size()) &&
+                            (draft_confs[base_off] >= 0.0f);
+                        const bool use_oco = (!is_greedy) && (c1_oco_p1_saved_n >= sds.k_neural);
+                        for (int j = 0; j < sds.k_neural && j < ds41::runtime::kMaxSpecK; ++j) {
+                            double pj = 0.0;
+                            if (use_oco) {
+                                const double raw = c1_oco_p1_saved[j];
+                                pj = (std::isfinite(raw) && raw > 0.0) ? std::clamp(raw, 0.0, 1.0) : 0.0;
+                            } else if (has_dc) {
+                                const float raw = draft_confs[base_off + static_cast<size_t>(j)];
+                                pj = (std::isfinite(raw) && raw > 0.0f)
+                                    ? std::clamp(static_cast<double>(raw), 0.0, 1.0) : 0.0;
+                            }
+                            s_neural *= pj;
+                            e_neural += s_neural;
+                        }
+                        const int chosen_add = ds41::c1_wide15::select_wide_tail_len(
+                            sds.k_neural, e_neural, s_neural,
+                            tail_avail, tail_match_len, engine->copy_draft_min_len,
+                            r.c1_adapt_state.pld_surv, eff_c1_cost, engine->c1_wide15_cfg,
+                            c1_kv_delta_ms);
+                        if (chosen_add <= 0) {
+                            chain_toks.clear();
+                        } else if (chosen_add < static_cast<int>(chain_toks.size())) {
+                            chain_toks.resize(static_cast<size_t>(chosen_add));
+                        }
+                    }
                     const int req_min_len = used_corpus_tail ? 1 : engine->copy_draft_min_len;
                     if (static_cast<int>(chain_toks.size()) >= req_min_len) {
                         if (static_cast<int>(chain_toks.size()) > room) {
                             chain_toks.resize(static_cast<size_t>(room));
                         }
-                        const int32_t added = static_cast<int32_t>(chain_toks.size());
-                        if (is_stoch_sam) {
-                            for (int32_t c = 0; c < added; ++c) {
-                                sds.sam_specs[sds.k_neural + c] = ds41::stoch_sam::SamProposalSpec::point_mass(
-                                    chain_toks[static_cast<size_t>(c)],
-                                    engine->stoch_sam_cfg.point_mass_min_order);
-                            }
+                        // Fail-closed invariant: never exceed kMaxSpecK (8) when use_block_verify is active.
+                        if (sds.use_block_verify &&
+                            sds.k_neural + static_cast<int>(chain_toks.size()) > ds41::runtime::kMaxSpecK) {
+                            const int safe_add = std::max(0, ds41::runtime::kMaxSpecK - sds.k_neural);
+                            chain_toks.resize(static_cast<size_t>(safe_add));
                         }
-                        sds.sam_chain_tokens = std::move(chain_toks);
-                        sds.k_slot = sds.k_neural + added;
-                        cur_batch_rows += added;
+                        if (static_cast<int>(chain_toks.size()) >= req_min_len) {
+                            const int32_t added = static_cast<int32_t>(chain_toks.size());
+                            if (is_stoch_sam) {
+                                for (int32_t c = 0; c < added; ++c) {
+                                    sds.sam_specs[sds.k_neural + c] = ds41::stoch_sam::SamProposalSpec::point_mass(
+                                        chain_toks[static_cast<size_t>(c)],
+                                        engine->stoch_sam_cfg.point_mass_min_order);
+                                }
+                            }
+                            sds.sam_chain_tokens = std::move(chain_toks);
+                            sds.k_slot = sds.k_neural + added;
+                            cur_batch_rows += added;
+                        }
                     }
+                }
+
+                // Post-DSpark Grammar Snap, Illegal-Token Truncation & Forced Tail-Append
+                for (size_t sds_idx = 0; sds_idx < dec_slots.size(); ++sds_idx) {
+                    auto& sds = dec_slots[sds_idx];
+                    const auto& r = engine->reqs.at(sds.req_id);
+                    if (!r.grammar.active() || sds.used_copy_draft || sds.neural_idx < 0 || sds.k_slot <= 0) {
+                        continue;
+                    }
+                    const int max_k_pos = std::max(0, (max_model_len - 1) - r.next_pos);
+                    const int max_k_gen = std::max(0, r.params.max_tokens - r.generated - 1);
+                    const int batch_room_g = std::max(0, verify_limit - cur_batch_rows);
+                    const int max_k_verifier_g = sds.use_block_verify
+                        ? ds41::kv_layout::kMaxSpecK
+                        : ds41::kv_layout::kMaxTotalSpecK;
+                    const int max_k_g = std::min<int>({
+                        max_k_verifier_g,
+                        max_k_pos,
+                        max_k_gen,
+                        sds.k_slot + batch_room_g
+                    });
+                    int32_t gbuf[ds41::kv_layout::kMaxTotalSpecK]{};
+                    const int k_in = std::min(sds.k_slot, max_k_g);
+                    for (int j = 0; j < k_in; ++j) {
+                        gbuf[j] = sds.draft_token_at(j, draft_toks, max_k_neural);
+                    }
+                    const int k_new = r.grammar.snap_and_extend_draft_chain(gbuf, k_in, max_k_g, ds41::kVocabSize);
+                    const int delta_rows = k_new - sds.k_slot;
+                    const int n_keep = std::min(k_new, sds.k_neural);
+                    for (int j = 0; j < n_keep; ++j) {
+                        draft_toks[static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural) + j] = gbuf[j];
+                    }
+                    sds.k_neural = n_keep;
+                    if (k_new > n_keep) {
+                        sds.sam_chain_tokens.assign(gbuf + n_keep, gbuf + k_new);
+                    } else {
+                        sds.sam_chain_tokens.clear();
+                    }
+                    sds.k_slot = k_new;
+                    cur_batch_rows += delta_rows;
                 }
             }
 
@@ -4682,7 +4978,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (engine->wpr_v2_enabled) {
                             wpr_step_prov = ds41::p23b::WprV2StepProvenance{};
                             (void)ds41::p23b::apply_wpr_v2_multi_depth(
-                                r0_mut.wpr_state, dec_slots[0].base_pos, dec_slots[0].k_slot,
+                                r0_mut.wpr_state, dec_slots[0].base_pos, dec_slots[0].k_neural,
                                 r0_mut.params.seed, r0_mut.params.temperature, r0_mut.params.top_p, r0_mut.params.top_k,
                                 fork_prim_toks, fork_sib_toks, nullptr,
                                 fork_p1, fork_p2, nullptr,
@@ -4754,7 +5050,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     } else if (c1_dink_plan.use_fork) {
                         cand_branches[cand_n++] = {c1_dink_plan.fork_depth, c1_dink_plan.fork_alt_tok, 1};
                     }
-                } else {
+                } else if (ds41::c1_wide15::allow_legacy_selective_fork(
+                               c1_wide15_step,
+                               !dec_slots[0].sam_chain_tokens.empty(),
+                               dec_slots[0].k_slot,
+                               total_verify_rows)) {
                     ds41::spec_fork::SelectiveForkConfig fcfg = engine->spec_fork_cfg;
                     fcfg.max_extra_rows = 1; // 1-row fork (M = K + 2, sibling + bonus)
                     fcfg.base_step_ms = static_cast<double>(engine->step_curve.total_step_ms_for_batch(
@@ -4799,11 +5099,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     : kMaxWireForkBranches;
                 const int32_t exec_cap = std::min<int32_t>(max_exec_forks, max_logits_forks);
 
-                const int32_t max_row_budget = std::min<int32_t>(
+                int32_t max_row_budget = std::min<int32_t>(
                     std::max<int32_t>(0, std::min<int32_t>(ds41::ytree_p28a::kMaxVerifyM, verify_limit) - total_verify_rows),
                     need_logits_row
                         ? std::max<int32_t>(0, engine->tp4_runtime.logits_buf_rows() - total_verify_rows)
                         : ds41::ytree_p28a::kMaxVerifyM);
+                if (c1_wide15_step) {
+                    max_row_budget = std::min<int32_t>(
+                        max_row_budget,
+                        std::max<int32_t>(0, ds41::c1_wide15::kMaxVerifyM - total_verify_rows));
+                }
                 const bool allow_ytree_cont_exec =
                     engine->ytree_fork_cont_cfg.enabled &&
                     use_gumbel_top8_step &&
@@ -5242,6 +5547,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 bv_reqs.reserve(static_cast<size_t>(num_bv_active));
                 for (auto& sds : dec_slots) {
                     if (!sds.use_block_verify || sds.k_slot <= 0) continue;
+                    if (sds.k_slot > ds41::runtime::kMaxSpecK) return DS41_ERR_INTERNAL;
                     const auto& r = engine->reqs.at(sds.req_id);
                     ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq req{};
                     // Pass 25B: Per-request HfdThinkGuard gates HFD-1214 BlockVerify distillation update cleanly;
@@ -5358,7 +5664,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 const bool used_bv = (!used_fork_exact_fp64 && sds.bv_idx >= 0 &&
                                       static_cast<size_t>(sds.bv_idx) < bv_outs.size());
-                int32_t step_emit_toks[ds41::spec_fork::kMaxEmittedTokens]{};
+                constexpr int32_t kStepEmitCap =
+                    (ds41::kv_layout::kMaxTotalSpecK + 3 > ds41::spec_fork::kMaxEmittedTokens)
+                        ? (ds41::kv_layout::kMaxTotalSpecK + 3)
+                        : ds41::spec_fork::kMaxEmittedTokens;
+                int32_t step_emit_toks[kStepEmitCap]{};
                 int step_emit_n = 0;
                 int accepted_primary = 0;
                 bool took_sibling = false;
@@ -5679,7 +5989,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     (void)engine->spec_memory.ingest_verified_with_prefix(
                         sm_pre_tail, sm_pre_tail_len, step_emit_toks, static_cast<size_t>(emitted));
                 }
-                // Pass 15P / 19A: Strictly post-verify per-request TAGE-RAS + per-request BetaSamCalibrator!
+                // Pass 15P / 19A: Strictly post-verify per-request TAGE-RAS update!
                 if (emitted > 0) {
                     if (r.spec_state.local_tage_ras) {
                         r.spec_state.local_tage_ras->on_tokens_committed(
@@ -5921,10 +6231,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         sds.draft_source != ds41::c1::DraftSource::PLD && !sds.used_copy_draft) {
                         const int n_prop = (sds.k_neural > 0) ? sds.k_neural : sds.k_slot;
                         const int n_acc  = std::min<int>(accepted_primary, n_prop);
+                        const int neural_emitted = (c1_wide15_step && !sds.sam_chain_tokens.empty())
+                            ? std::min<int>(emitted, n_prop + 1)
+                            : emitted;
                         const double mod_ms = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
-                            engine->c1_tree_cost_v2, n_prop, c1_kv_delta_ms);
+                            eff_c1_cost, n_prop, c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(
-                            n_prop, n_acc, emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg);
+                            n_prop, n_acc, neural_emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg);
+                    }
+                    if (s_i == 0u && emitted > 0 && !quarantined && c1_wide15_step &&
+                        sds.draft_source != ds41::c1::DraftSource::PLD && !sds.used_copy_draft &&
+                        !sds.sam_chain_tokens.empty() && accepted_primary >= sds.k_neural) {
+                        const int tail_prop = static_cast<int>(sds.sam_chain_tokens.size());
+                        const int tail_acc  = std::min<int>(tail_prop, accepted_primary - sds.k_neural);
+                        r.c1_adapt_state.pld_surv.observe(tail_prop, tail_acc);
                     }
 
                     // Truncate rejected suffix & commit anchor tap + ALL accepted DSpark window rows.
@@ -5970,9 +6290,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 if (s_i == 0u && dec_slots.size() == 1u && engine->c1_adapt_cfg.spec_stats) {
+                    const int wide_tail_k = (!sds.used_copy_draft && !sds.sam_chain_tokens.empty())
+                        ? static_cast<int>(sds.sam_chain_tokens.size())
+                        : 0;
+                    const int wide_tail_acc = (wide_tail_k > 0)
+                        ? std::clamp(accepted_primary - sds.k_neural, 0, wide_tail_k)
+                        : 0;
                     engine->c1_spec_stats.record_step(
                         sds.draft_source, sds.k_slot, accepted_drafts,
-                        total_verify_rows, sds.c1_k8_linear_selected);
+                        total_verify_rows, sds.c1_k8_linear_selected,
+                        wide_tail_k, wide_tail_acc);
                     if ((engine->c1_spec_stats.steps_total & 511u) == 0u) {
                         engine->log_c1_spec_stats("periodic");
                     }

@@ -47,10 +47,10 @@ inline constexpr bool feasible_rows(int m) noexcept {
     return (m >= 1 && m <= 24) || m == 28 || m == 32 || m == 36 || m == 40 || m == 48 || m == 56 || m == 64;
 }
 
-// Extended canonical decode bucket predicate for M <= 192.
+// Extended canonical decode bucket predicate for M <= 192 (incl. 72, 112).
 inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept {
     if (m > max_rows) return false;
-    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96 || m == 128 || m == 160 || m == 192));
+    return feasible_rows(m) || (max_rows > kMaxRows && (m == 72 || m == 80 || m == 96 || m == 112 || m == 128 || m == 160 || m == 192));
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
@@ -64,9 +64,9 @@ inline constexpr int kNumAnchors = 4;
 inline constexpr std::array<int, kNumKnots>   kKnotRows   = {1, 8, 9, 16, 17, 24, 32, 48, 64};
 inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 
-// The graph sizes above 64 rows (feasible_rows_ext).
-inline constexpr int kNumWideKnots = 5;
-inline constexpr std::array<int, kNumWideKnots> kWideKnotRows = {80, 96, 128, 160, 192};
+// The graph sizes above 64 rows (feasible_rows_ext, incl. 72 and 112).
+inline constexpr int kNumWideKnots = 7;
+inline constexpr std::array<int, kNumWideKnots> kWideKnotRows = {72, 80, 96, 112, 128, 160, 192};
 static_assert(kWideKnotRows.back() == kExtMaxRows);
 
 struct CostTable {
@@ -97,7 +97,7 @@ struct CostTable {
     // 192 rows keep their price. Measured without bits 2 to 64: they lower the last two entries, which
     // "wide:" in DS41_PROFILED_BUDGET_TABLE can then replace.
     bool wide = false;
-    std::array<float, kNumWideKnots> wide_ms = {17.7f, 30.2f, 50.7f, 85.6f, 102.4f};
+    std::array<float, kNumWideKnots> wide_ms = {8.85f, 17.7f, 30.2f, 40.45f, 50.7f, 85.6f, 102.4f};
 
     float above_64_ms(int rows) const noexcept {
         const int r = std::min(rows, kExtMaxRows);

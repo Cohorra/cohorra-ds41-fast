@@ -168,7 +168,11 @@ struct ActiveReq {
         on_committed_token(tok);
         if (auto* own = spec_state.local_tage_ras.get()) {
             own->reset_slot(0);
-            own->on_tokens_committed(0, prompt.data(), prompt.size());
+            const auto win = ds41::first_token::prompt_learn_window(
+                prompt.data(), prompt.size(), ds41::first_token::env_prompt_learn_last64k());
+            if (win.len > 0u) {
+                own->on_tokens_committed(0, win.data, win.len);
+            }
             own->on_tokens_committed(0, &tok, 1u);
         }
     }

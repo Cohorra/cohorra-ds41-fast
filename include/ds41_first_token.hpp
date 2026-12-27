@@ -31,6 +31,33 @@ inline bool parse_env(const char* e) noexcept {
 // Prompt tokens the draft index looks back on.
 inline constexpr size_t kIndexTailTokens = 65536u;
 
+// Opt-in switch (`DS41_PROMPT_LEARN_LAST64K`, default OFF = 0): cap TAGE / suffix prompt-learn ingestion
+// to the last 64K tokens (`kIndexTailTokens`) so 10x1M admission never stalls the
+// hot engine loop. Draft-only hint (target verification remains 0-ULP bit-exact).
+inline bool parse_prompt_learn_last64k(const char* e) noexcept {
+    return (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+}
+inline bool env_prompt_learn_last64k() noexcept {
+    static const bool on = parse_prompt_learn_last64k(std::getenv("DS41_PROMPT_LEARN_LAST64K"));
+    return on;
+}
+
+struct PromptLearnWindow {
+    const int32_t* data = nullptr;
+    size_t         len  = 0u;
+};
+
+inline PromptLearnWindow prompt_learn_window(
+    const int32_t* prompt_data,
+    size_t prompt_len,
+    bool last64k_enabled,
+    size_t max_tail = kIndexTailTokens
+) noexcept {
+    if (!prompt_data || prompt_len == 0u) return {nullptr, 0u};
+    if (!last64k_enabled || prompt_len <= max_tail) return {prompt_data, prompt_len};
+    return {prompt_data + (prompt_len - max_tail), max_tail};
+}
+
 // Prompt part of a draft index that is still to be built. It must go in before the first committed
 // token, so the owner flushes it at the top of its commit hook.
 struct PendingPromptIndex {

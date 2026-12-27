@@ -784,12 +784,13 @@ void test_p1_graph_key_prologue_shard_main() {
     assert(hasher(k_trace) != hasher(k_conf));
 }
 
-// Host bit-exact simulator of Ds41KvPool snapshot state (legacy per-slot vs batched A3).
+// Host bit-exact simulator of Ds41KvPool snapshot state (legacy per-slot vs batched A3,
+// updated for flat batch-row SWA snap `[num_layers, 192, 512]` & flat even `[3, 160]`).
 struct SimKvSnapshotBuffers {
     int max_slots = 0;
     int num_layers = 0;
     std::vector<uint16_t> win_ring;          // [max_slots, num_layers, 128, 512]
-    std::vector<uint16_t> snap_ring;         // [max_slots, num_layers, 9, 512]
+    std::vector<uint16_t> snap_ring;         // [num_layers, kMaxSpecSnapRows, 512]
     std::vector<uint32_t> carry_ckv_bits;    // [max_slots, 3, 512]
     std::vector<uint32_t> carry_cscore_bits; // [max_slots, 3, 512]
     std::vector<int32_t> carry_pos;          // [max_slots, 3]
@@ -797,18 +798,25 @@ struct SimKvSnapshotBuffers {
     std::vector<uint32_t> snap_carry_cscore_bits;
     std::vector<int32_t> snap_carry_pos;
     std::vector<int32_t> slot_snap_base;     // [max_slots]
-    std::vector<int32_t> spec_even_pos;      // [max_slots, 3, kMaxSpecEvenSlots]
+    std::vector<uint32_t> slot_snap_even_meta; // [max_slots]
+    std::vector<int32_t> spec_even_pos;      // [3, kMaxSpecEvenTotal]
     std::vector<int> slot_seq_len;
     std::vector<uint8_t> slot_snap_valid;
     std::vector<int> slot_snap_base_pos;
     std::vector<int> slot_snap_k;
+    std::vector<int> slot_snap_off;
+    std::vector<int> slot_snap_cap;
+    std::vector<int> slot_even_off;
+    std::vector<int> slot_even_cap;
+    int next_snap_row = 0;
+    int next_even_row = 0;
     int active_spec_snapshots = 0;
 
     void init(int slots, int layers) {
         max_slots = slots;
         num_layers = layers;
         const size_t win_sz = static_cast<size_t>(slots) * layers * kSwaWindow * kHeadDim;
-        const size_t snap_sz = static_cast<size_t>(slots) * layers * kv_layout::kMaxSpecSnapRing * kHeadDim;
+        const size_t snap_sz = static_cast<size_t>(layers) * kv_layout::kMaxSpecSnapRows * kHeadDim;
         const size_t carry_sz = static_cast<size_t>(slots) * 3u * kHeadDim;
         win_ring.resize(win_sz);
         snap_ring.assign(snap_sz, 0xBEEFu);
@@ -819,11 +827,18 @@ struct SimKvSnapshotBuffers {
         snap_carry_cscore_bits.assign(carry_sz, 0xDEADBEEFu);
         snap_carry_pos.assign(static_cast<size_t>(slots) * 3u, 777);
         slot_snap_base.assign(static_cast<size_t>(slots), -99);
-        spec_even_pos.assign(static_cast<size_t>(slots) * 3u * kv_layout::kMaxSpecEvenSlots, 12345);
+        slot_snap_even_meta.assign(static_cast<size_t>(slots), 0xDEAD0000u);
+        spec_even_pos.assign(3u * kv_layout::kMaxSpecEvenTotal, 12345);
         slot_seq_len.resize(static_cast<size_t>(slots));
         slot_snap_valid.assign(static_cast<size_t>(slots), 0u);
         slot_snap_base_pos.assign(static_cast<size_t>(slots), -1);
         slot_snap_k.assign(static_cast<size_t>(slots), 0);
+        slot_snap_off.assign(static_cast<size_t>(slots), -1);
+        slot_snap_cap.assign(static_cast<size_t>(slots), 0);
+        slot_even_off.assign(static_cast<size_t>(slots), -1);
+        slot_even_cap.assign(static_cast<size_t>(slots), 0);
+        next_snap_row = 0;
+        next_even_row = 0;
         active_spec_snapshots = 0;
 
         // Deterministic synthetic pattern including wraparound lengths, -0.0f, and NaN bit payloads.
@@ -851,18 +866,41 @@ struct SimKvSnapshotBuffers {
         for (int b = 0; b < count; ++b) {
             const int slot_id = slot_ids[b];
             const int max_draft_k = ks[b];
-            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxSpecK) {
+            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxTotalSpecK) {
                 return false;
             }
             const int base_pos = slot_seq_len[static_cast<size_t>(slot_id)];
-            const int snap_cnt = std::min(kv_layout::kMaxSpecSnapRing, max_draft_k + 1);
+            const int snap_cnt = std::min(kv_layout::kMaxTotalSpecSnapRing, max_draft_k + 1);
+            const int even_cap = (snap_cnt + 1) / 2;
+            if (active_spec_snapshots == 0) {
+                next_snap_row = 0;
+                next_even_row = 0;
+            }
+            int snap_off = slot_snap_off[static_cast<size_t>(slot_id)];
+            int even_off = slot_even_off[static_cast<size_t>(slot_id)];
+            const bool reuse_snap = slot_snap_valid[static_cast<size_t>(slot_id)] && snap_off >= 0 &&
+                                    slot_snap_cap[static_cast<size_t>(slot_id)] >= snap_cnt;
+            const bool reuse_even = slot_snap_valid[static_cast<size_t>(slot_id)] && even_off >= 0 &&
+                                    slot_even_cap[static_cast<size_t>(slot_id)] >= even_cap;
+            int new_next_snap = next_snap_row;
+            int new_next_even = next_even_row;
+            if (!reuse_snap) {
+                if (new_next_snap + snap_cnt > kv_layout::kMaxSpecSnapRows) return false;
+                snap_off = new_next_snap;
+                new_next_snap += snap_cnt;
+            }
+            if (!reuse_even) {
+                if (new_next_even + even_cap > kv_layout::kMaxSpecEvenTotal) return false;
+                even_off = new_next_even;
+                new_next_even += even_cap;
+            }
             for (int layer = 0; layer < num_layers; ++layer) {
                 for (int j = 0; j < snap_cnt; ++j) {
                     const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
                     const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) +
                                         static_cast<size_t>(ring_slot)) * kHeadDim;
-                    const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) *
-                                         kv_layout::kMaxSpecSnapRing) + static_cast<size_t>(j)) * kHeadDim;
+                    const size_t dst = (static_cast<size_t>(layer) * kv_layout::kMaxSpecSnapRows +
+                                        static_cast<size_t>(snap_off + j)) * kHeadDim;
                     std::memcpy(snap_ring.data() + dst, win_ring.data() + src, kHeadDim * sizeof(uint16_t));
                 }
             }
@@ -874,14 +912,26 @@ struct SimKvSnapshotBuffers {
             std::memcpy(snap_carry_pos.data() + static_cast<size_t>(slot_id) * 3u,
                         carry_pos.data() + static_cast<size_t>(slot_id) * 3u, 3u * sizeof(int32_t));
             slot_snap_base[static_cast<size_t>(slot_id)] = base_pos;
-            std::memset(spec_even_pos.data() + static_cast<size_t>(slot_id) * 3u * kv_layout::kMaxSpecEvenSlots,
-                        0xFF, 3u * kv_layout::kMaxSpecEvenSlots * sizeof(int32_t));
+            const int eff_even_cap = reuse_even ? slot_even_cap[static_cast<size_t>(slot_id)] : even_cap;
+            slot_snap_even_meta[static_cast<size_t>(slot_id)] = pack_spec_even_meta(even_off, eff_even_cap);
+            for (int src = 0; src < 3; ++src) {
+                for (int e = 0; e < eff_even_cap; ++e) {
+                    spec_even_pos[static_cast<size_t>(src) * kv_layout::kMaxSpecEvenTotal +
+                                  static_cast<size_t>(even_off + e)] = -1;
+                }
+            }
             if (!slot_snap_valid[static_cast<size_t>(slot_id)]) {
                 slot_snap_valid[static_cast<size_t>(slot_id)] = 1u;
                 ++active_spec_snapshots;
             }
             slot_snap_base_pos[static_cast<size_t>(slot_id)] = base_pos;
             slot_snap_k[static_cast<size_t>(slot_id)] = max_draft_k;
+            slot_snap_off[static_cast<size_t>(slot_id)] = snap_off;
+            slot_snap_cap[static_cast<size_t>(slot_id)] = std::max(slot_snap_cap[static_cast<size_t>(slot_id)], snap_cnt);
+            slot_even_off[static_cast<size_t>(slot_id)] = even_off;
+            slot_even_cap[static_cast<size_t>(slot_id)] = eff_even_cap;
+            next_snap_row = new_next_snap;
+            next_even_row = new_next_even;
         }
         return true;
     }
@@ -889,18 +939,25 @@ struct SimKvSnapshotBuffers {
     bool run_batched_a3(const int32_t* slot_ids, const int32_t* ks, int count, int fail_at_chunk = -1) {
         if (count == 0) return true;
         if (count < 0 || !slot_ids || !ks) return false;
+        if (active_spec_snapshots == 0) {
+            next_snap_row = 0;
+            next_even_row = 0;
+        }
+        const int start_snap = next_snap_row;
+        const int start_even = next_even_row;
         SpecSnapshotSlotPlan fixed_plan[128];
         std::vector<SpecSnapshotSlotPlan> dyn_plan;
         const SpecSnapshotSlotPlan* plan_ptr = nullptr;
         int plan_count = 0;
         if (max_slots <= 128) {
             if (!pack_spec_snapshot_plan_fixed(slot_ids, ks, count, max_slots, slot_seq_len.data(),
-                                               fixed_plan, 128, plan_count)) {
+                                               fixed_plan, 128, plan_count, start_snap, start_even)) {
                 return false;
             }
             plan_ptr = fixed_plan;
         } else {
-            if (!build_spec_snapshot_plan(slot_ids, ks, count, max_slots, slot_seq_len.data(), dyn_plan)) {
+            if (!build_spec_snapshot_plan(slot_ids, ks, count, max_slots, slot_seq_len.data(), dyn_plan,
+                                          start_snap, start_even)) {
                 return false;
             }
             plan_ptr = dyn_plan.data();
@@ -911,10 +968,14 @@ struct SimKvSnapshotBuffers {
             const SpecSnapshotBatchMeta meta = pack_spec_snapshot_chunk(plan_ptr, off, plan_count);
             if (chunk_idx == fail_at_chunk) return false;
             // Execute exact CTA grid dim3(num_layers + 1, meta.count) x 256 threads
-            // mirroring rt_kv_spec_snapshot_batch_kernel (src/runtime/18_dspark_kernels.cuh:203-254)
+            // mirroring rt_kv_spec_snapshot_batch_kernel (src/runtime/18_dspark_kernels.cuh)
             // with 16-byte (uint4-equivalent) lane-by-lane indexing.
             for (int blk_y = 0; blk_y < meta.count; ++blk_y) {
                 const auto item = meta.items[blk_y];
+                const int snap_cnt = static_cast<int>(item.snap_cnt);
+                const int snap_off = static_cast<int>(item.snap_off);
+                const int even_off = static_cast<int>(item.even_off);
+                const int even_cap = static_cast<int>(item.even_cap);
                 for (int blk_x = 0; blk_x <= num_layers; ++blk_x) {
                     if (blk_x < num_layers) {
                         const int layer = blk_x;
@@ -922,12 +983,12 @@ struct SimKvSnapshotBuffers {
                             (static_cast<size_t>(item.slot_id) * static_cast<size_t>(num_layers) +
                              static_cast<size_t>(layer)) * static_cast<size_t>(kSwaWindow);
                         const size_t dst_layer_base =
-                            (static_cast<size_t>(item.slot_id) * static_cast<size_t>(num_layers) +
-                             static_cast<size_t>(layer)) * static_cast<size_t>(kv_layout::kMaxSpecSnapRing);
+                            static_cast<size_t>(layer) * static_cast<size_t>(kv_layout::kMaxSpecSnapRows) +
+                            static_cast<size_t>(snap_off);
                         for (int tid = 0; tid < 256; ++tid) {
                             const int grp = tid >> 6;   // 0..3
                             const int lane = tid & 63;  // 0..63 (64 * 16B = 1024B = 512 BF16)
-                            for (int j = grp; j < item.snap_cnt; j += 4) {
+                            for (int j = grp; j < snap_cnt; j += 4) {
                                 const int ring_slot = (item.base_pos + j) & (kSwaWindow - 1);
                                 const size_t src = (src_layer_base + static_cast<size_t>(ring_slot)) * kHeadDim +
                                                    static_cast<size_t>(lane) * 8u;
@@ -940,7 +1001,7 @@ struct SimKvSnapshotBuffers {
                         constexpr int kCarryVec4 = (3 * kHeadDim) / 4; // 384 x 16B = 6144B
                         const size_t carry_slot_vec4 =
                             static_cast<size_t>(item.slot_id) * static_cast<size_t>(kCarryVec4);
-                        constexpr int kEvenPosSlots = 3 * kv_layout::kMaxSpecEvenSlots;
+                        const int total_ep = 3 * even_cap;
                         for (int tid = 0; tid < 256; ++tid) {
                             for (int i = tid; i < kCarryVec4; i += 256) {
                                 const size_t elem_off = (carry_slot_vec4 + static_cast<size_t>(i)) * 4u;
@@ -956,10 +1017,16 @@ struct SimKvSnapshotBuffers {
                             }
                             if (tid == 0) {
                                 slot_snap_base[static_cast<size_t>(item.slot_id)] = item.base_pos;
+                                slot_snap_even_meta[static_cast<size_t>(item.slot_id)] =
+                                    pack_spec_even_meta(even_off, even_cap);
                             }
-                            if (tid < kEvenPosSlots) {
-                                spec_even_pos[static_cast<size_t>(item.slot_id) * static_cast<size_t>(kEvenPosSlots) +
-                                              static_cast<size_t>(tid)] = -1;
+                            if (tid < total_ep) {
+                                const int src = tid / even_cap;
+                                const int e   = tid - src * even_cap;
+                                if (even_off + e < kv_layout::kMaxSpecEvenTotal) {
+                                    spec_even_pos[static_cast<size_t>(src) * kv_layout::kMaxSpecEvenTotal +
+                                                  static_cast<size_t>(even_off + e)] = -1;
+                                }
                             }
                         }
                     }
@@ -974,6 +1041,12 @@ struct SimKvSnapshotBuffers {
                 }
                 slot_snap_base_pos[static_cast<size_t>(p.slot_id)] = p.base_pos;
                 slot_snap_k[static_cast<size_t>(p.slot_id)] = p.last_k;
+                slot_snap_off[static_cast<size_t>(p.slot_id)] = p.snap_off;
+                slot_snap_cap[static_cast<size_t>(p.slot_id)] = p.snap_cnt;
+                slot_even_off[static_cast<size_t>(p.slot_id)] = p.even_off;
+                slot_even_cap[static_cast<size_t>(p.slot_id)] = p.even_cap;
+                next_snap_row = std::max(next_snap_row, p.snap_off + p.snap_cnt);
+                next_even_row = std::max(next_even_row, p.even_off + p.even_cap);
             }
         }
         return true;
@@ -985,16 +1058,68 @@ struct SimKvSnapshotBuffers {
                snap_carry_cscore_bits == o.snap_carry_cscore_bits &&
                snap_carry_pos == o.snap_carry_pos &&
                slot_snap_base == o.slot_snap_base &&
+               slot_snap_even_meta == o.slot_snap_even_meta &&
                spec_even_pos == o.spec_even_pos &&
                slot_snap_valid == o.slot_snap_valid &&
                slot_snap_base_pos == o.slot_snap_base_pos &&
                slot_snap_k == o.slot_snap_k &&
+               slot_snap_off == o.slot_snap_off &&
+               slot_snap_cap == o.slot_snap_cap &&
+               slot_even_off == o.slot_even_off &&
+               slot_even_cap == o.slot_even_cap &&
                active_spec_snapshots == o.active_spec_snapshots;
+    }
+
+    // Logical per-slot equivalence (allows different flat offset allocation when duplicates grow).
+    bool logical_equals(const SimKvSnapshotBuffers& o) const {
+        if (snap_carry_ckv_bits != o.snap_carry_ckv_bits ||
+            snap_carry_cscore_bits != o.snap_carry_cscore_bits ||
+            snap_carry_pos != o.snap_carry_pos ||
+            slot_snap_base != o.slot_snap_base ||
+            slot_snap_valid != o.slot_snap_valid ||
+            slot_snap_base_pos != o.slot_snap_base_pos ||
+            slot_snap_k != o.slot_snap_k ||
+            slot_snap_cap != o.slot_snap_cap ||
+            slot_even_cap != o.slot_even_cap ||
+            active_spec_snapshots != o.active_spec_snapshots) {
+            return false;
+        }
+        for (int s = 0; s < max_slots; ++s) {
+            if (!slot_snap_valid[static_cast<size_t>(s)]) continue;
+            const int cnt = slot_snap_cap[static_cast<size_t>(s)];
+            const int off_a = slot_snap_off[static_cast<size_t>(s)];
+            const int off_b = o.slot_snap_off[static_cast<size_t>(s)];
+            for (int layer = 0; layer < num_layers; ++layer) {
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t ia = (static_cast<size_t>(layer) * kv_layout::kMaxSpecSnapRows +
+                                       static_cast<size_t>(off_a + j)) * kHeadDim;
+                    const size_t ib = (static_cast<size_t>(layer) * kv_layout::kMaxSpecSnapRows +
+                                       static_cast<size_t>(off_b + j)) * kHeadDim;
+                    if (std::memcmp(snap_ring.data() + ia, o.snap_ring.data() + ib,
+                                    kHeadDim * sizeof(uint16_t)) != 0) {
+                        return false;
+                    }
+                }
+            }
+            const int ecap = slot_even_cap[static_cast<size_t>(s)];
+            const int eoff_a = slot_even_off[static_cast<size_t>(s)];
+            const int eoff_b = o.slot_even_off[static_cast<size_t>(s)];
+            for (int src = 0; src < 3; ++src) {
+                for (int e = 0; e < ecap; ++e) {
+                    const int32_t va = spec_even_pos[static_cast<size_t>(src) * kv_layout::kMaxSpecEvenTotal +
+                                                     static_cast<size_t>(eoff_a + e)];
+                    const int32_t vb = o.spec_even_pos[static_cast<size_t>(src) * kv_layout::kMaxSpecEvenTotal +
+                                                       static_cast<size_t>(eoff_b + e)];
+                    if (va != vb) return false;
+                }
+            }
+        }
+        return true;
     }
 };
 
 void test_a3_bit_exact_equivalence_and_edge_cases() {
-    // 1. Test C = 1, 2, 4, 8, 16, 32, 64 against legacy per-slot loop.
+    // 1. Test C = 1, 2, 4, 8, 16, 32, 64 against legacy per-slot loop (within flat 192-row budget).
     const int batches[] = {1, 2, 4, 8, 16, 32, 64};
     for (int B : batches) {
         SimKvSnapshotBuffers legacy{};
@@ -1003,13 +1128,29 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         batched.init(64, 4);
         std::vector<int32_t> slots(static_cast<size_t>(B));
         std::vector<int32_t> ks(static_cast<size_t>(B));
+        const int max_k_for_b = (B <= 16) ? kv_layout::kMaxSpecK : ((B <= 32) ? 4 : 2);
         for (int i = 0; i < B; ++i) {
             slots[static_cast<size_t>(i)] = (i * 7) % 64;
-            ks[static_cast<size_t>(i)] = i % (kv_layout::kMaxSpecK + 1); // covers K = 0..8
+            ks[static_cast<size_t>(i)] = i % (max_k_for_b + 1);
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), B));
         assert(batched.run_batched_a3(slots.data(), ks.data(), B));
         assert(legacy.equals(batched));
+    }
+
+    // 1b. High-K speculative snapshot (K = 32 -> snap_cnt = 33, even_cap = 17) bit-exact.
+    {
+        SimKvSnapshotBuffers legacy{};
+        SimKvSnapshotBuffers batched{};
+        legacy.init(16, 4);
+        batched.init(16, 4);
+        const int32_t slots[4] = {0, 1, 2, 3};
+        const int32_t ks[4]    = {kv_layout::kMaxTotalSpecK, 24, 16, 8}; // 33+25+17+9 = 84 <= 192
+        assert(legacy.run_legacy_loop(slots, ks, 4));
+        assert(batched.run_batched_a3(slots, ks, 4));
+        assert(legacy.equals(batched));
+        assert(batched.next_snap_row == 84);
+        assert(batched.next_even_row == 17 + 13 + 9 + 5);
     }
 
     // 2. Test duplicate slot deduplication (keeps max snap_cnt for ring & last_k for host).
@@ -1022,7 +1163,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         const std::vector<int32_t> ks    = {8, 2, 3, 5, 6};
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), static_cast<int>(slots.size())));
         assert(batched.run_batched_a3(slots.data(), ks.data(), static_cast<int>(slots.size())));
-        assert(legacy.equals(batched));
+        assert(legacy.logical_equals(batched));
         assert(batched.active_spec_snapshots == 3);
         assert(batched.slot_snap_k[3] == 3);
         assert(batched.slot_snap_k[0] == 6);
@@ -1039,7 +1180,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = i % 2; // sum(ks+1) = 150 <= 192, sum(even_cap) = 100 <= 160
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), 100));
         assert(batched.run_batched_a3(slots.data(), ks.data(), 100));
@@ -1047,7 +1188,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         assert(batched.active_spec_snapshots == 100);
     }
 
-    // 4. Fail-closed atomic validation: invalid entry at end leaves ZERO host/device mutation.
+    // 4. Fail-closed atomic validation: invalid entry or flat budget overflow leaves ZERO mutation.
     {
         SimKvSnapshotBuffers before{};
         SimKvSnapshotBuffers attempt{};
@@ -1060,8 +1201,14 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         assert(attempt.equals(before));
 
         const int32_t ok_slot_ids[3] = {0, 1, 2};
-        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxSpecK + 1};
+        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxTotalSpecK + 1};
         assert(!attempt.run_batched_a3(ok_slot_ids, bad_ks, 3));
+        assert(attempt.equals(before));
+
+        // Exceed flat 192-row snapshot capacity (6 * 33 = 198 > 192) -> fail closed with 0 mutations!
+        const int32_t over_slots[6] = {0, 1, 2, 3, 4, 5};
+        const int32_t over_ks[6]    = {32, 32, 32, 32, 32, 32};
+        assert(!attempt.run_batched_a3(over_slots, over_ks, 6));
         assert(attempt.equals(before));
 
         const int32_t neg_ks[2] = {4, -1};
@@ -1089,7 +1236,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = i % 2;
         }
         assert(legacy_first64.run_legacy_loop(slots.data(), ks.data(), kMaxBatchSnapSlots));
         assert(!partial.run_batched_a3(slots.data(), ks.data(), 100, /*fail_at_chunk=*/1));

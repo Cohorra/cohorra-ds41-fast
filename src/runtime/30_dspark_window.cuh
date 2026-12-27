@@ -308,6 +308,9 @@ bool Ds41Tp4Runtime::should_shard_dspark_main_proj(int count) const noexcept {
 }
 
 l2pf_windows::Span Ds41Tp4Runtime::dspark_draft_head_span() const noexcept {
+    if (dspark_vocab_prune_ready()) {
+        return {d_prune_w4_, ds41::dspark_vocab_prune::weight_bytes(prune_v_loc_, prune_hidden_)};
+    }
     if (dspark_head_g16_) {
         const auto& g16 = weights_->lmhead_g16();
         return {g16.coarse, static_cast<size_t>(std::max(0, g16.vocab_local) / ds41::lmhead_g16::kTileRows) *
@@ -1017,6 +1020,44 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
     return true;
 }
 
+void Ds41Tp4Runtime::launch_dspark_bidir_attn(
+    const __nv_bfloat16* d_q_local,
+    const __nv_bfloat16* d_win_kv_pool,
+    const int32_t* d_slot_ids,
+    const int32_t* d_win_start,
+    const int32_t* d_win_count,
+    const __nv_bfloat16* d_draft_kv,
+    const void* d_attn_sink,
+    uint32_t sink_dtype,
+    __nv_bfloat16* d_o_local,
+    float softmax_scale,
+    int B, int blk, int H_local, int head_base_global,
+    int q_blk
+) const {
+    const int q_stride = (q_blk > 0) ? q_blk : blk;
+    const int M_cur = B * q_stride;
+    if (M_cur <= 0 || H_local <= 0) return;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(d_q_local)     & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_win_kv_pool) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_draft_kv)    & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_o_local)     & 15u) == 0u);
+    // Gate TC bidir attn (88.8 KiB SMEM = 1 CTA/SM) strictly to M_cur <= 16 (C1/C2):
+    // keeps full +1.07 gm C1 Decode win while avoiding C4/C8 1-CTA/SM occupancy drag.
+    if (dspark_cfg_.tc_attn && aligned16 && M_cur <= 16) {
+        rt_dspark_bidir_attn_tc_kernel<<<dim3((H_local + 15) / 16, M_cur, 1), 256, kDsparkTcAttnSmemBytes, stream_>>>(
+            d_q_local, d_win_kv_pool, d_slot_ids, d_win_start, d_win_count,
+            d_draft_kv, d_attn_sink, sink_dtype, d_o_local, softmax_scale,
+            B, blk, H_local, head_base_global, q_blk);
+        return;
+    }
+    const int h_warps = (M_cur <= 8) ? 1 : ((M_cur <= 16) ? 2 : 4);
+    rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps - 1) / h_warps, M_cur), dim3(32, h_warps), 0, stream_>>>(
+        d_q_local, d_win_kv_pool, d_slot_ids, d_win_start, d_win_count,
+        d_draft_kv, d_attn_sink, sink_dtype, d_o_local, softmax_scale,
+        B, blk, H_local, head_base_global, q_blk);
+}
+
 bool Ds41Tp4Runtime::debug_run_dspark_bidir_attn(
     const __nv_bfloat16* d_q_local,
     const __nv_bfloat16* d_win_kv_pool,
@@ -1049,12 +1090,11 @@ bool Ds41Tp4Runtime::debug_run_dspark_bidir_attn(
                                     cudaMemcpyHostToDevice, stream_), "H2D dbg win_count", err_out)) {
         return false;
     }
-    const int M_d = B * blk;
-    rt_dspark_bidir_attn_kernel<<<dim3((H_local + 3) / 4, M_d), dim3(32, 4), 0, stream_>>>(
+    launch_dspark_bidir_attn(
         d_q_local, d_win_kv_pool,
         d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
         d_draft_kv, d_attn_sink, sink_dtype,
-        d_o_local, softmax_scale, B, blk, H_local, head_base_global);
+        d_o_local, softmax_scale, B, blk, H_local, head_base_global, 0);
     return check_cuda(cudaStreamSynchronize(stream_), "sync debug_run_dspark_bidir_attn", err_out);
 }
 
@@ -1141,13 +1181,12 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     // 4. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
     const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-    const int h_warps = (M_d <= 8) ? 1 : ((M_d <= 16) ? 2 : 4);
-    rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps - 1) / h_warps, M_d), dim3(32, h_warps), 0, stream_>>>(
+    launch_dspark_bidir_attn(
         d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
         d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
         d_kv_win_cur_,
         lw.attn_sink.data, lw.attn_sink.dtype,
-        d_o_local_, attn_scale, B, blk, H_local, head_base);
+        d_o_local_, attn_scale, B, blk, H_local, head_base, 0);
 
     // 5. Inverse RoPE on o_local[..., -64:]
     rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_d), 32, 0, stream_>>>(
@@ -1527,6 +1566,526 @@ bool Ds41Tp4Runtime::ensure_dspark_int4_head(std::string* err_out) {
     dspark_int4_v_local_ = V_local;
     dspark_int4_hidden_ = H;
     invalidate_dspark_full_graphs();
+    return true;
+}
+
+void Ds41Tp4Runtime::release_dspark_vocab_prune(bool preserve_gpu_bufs) noexcept {
+    auto freep = [preserve_gpu_bufs](auto*& p) {
+        if (p) {
+            if (!preserve_gpu_bufs) cudaFree(p);
+            p = nullptr;
+        }
+    };
+    auto freeh = [preserve_gpu_bufs](auto*& p) {
+        if (p) {
+            if (!preserve_gpu_bufs) cudaFreeHost(p);
+            p = nullptr;
+        }
+    };
+    freep(d_prune_w4_);
+    freep(d_prune_s_bf16_);
+    freep(d_prune_mk_i8_w_);
+    freep(d_prune_mk_i8_sc_);
+    freep(d_prune_to_global_);
+    freep(d_prune_dyn_dst_);
+    freep(d_prune_dyn_src_);
+    freep(d_prune_dyn_gid_);
+    freep(d_prune_err_flag_);
+    freeh(h_prune_dyn_dst_);
+    freeh(h_prune_dyn_src_);
+    freeh(h_prune_dyn_gid_);
+    if (ev_prune_dyn_h2d_) {
+        if (!preserve_gpu_bufs) cudaEventDestroy(ev_prune_dyn_h2d_);
+        ev_prune_dyn_h2d_ = nullptr;
+    }
+    prune_dyn_h2d_pending_    = false;
+    prune_v_static_loc_       = 0;
+    prune_v_loc_              = 0;
+    prune_dyn_cap_            = 0;
+    prune_hidden_             = 0;
+    prune_d_mk_               = 0;
+    prune_mk_head_replicated_ = false;
+    prune_head_src_           = nullptr;
+    prune_mk_head_src_        = nullptr;
+    dspark_vocab_prune_ready_ = false;
+    prune_dyn_ring_.clear();
+}
+
+void Ds41Tp4Runtime::stage_dspark_vocab_prune_tokens(const int32_t* tok_ids, int count) noexcept {
+    if (!dspark_vocab_prune_ready() || !tok_ids || count <= 0) return;
+    (void)prune_dyn_ring_.stage_tokens(tok_ids, count);
+}
+
+bool Ds41Tp4Runtime::flush_dspark_vocab_prune_dyn_oov(std::string* err_out) {
+    if (!dspark_vocab_prune_ready() || prune_dyn_ring_.pending_count() == 0u) return true;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream_, &cap_st) == cudaSuccess &&
+        cap_st != cudaStreamCaptureStatusNone) {
+        return true; // defer DynOOV flush cleanly until outside CUDA Graph capture
+    }
+    if (prune_dyn_h2d_pending_ && ev_prune_dyn_h2d_ != nullptr) {
+        if (!check_cuda(cudaEventSynchronize(ev_prune_dyn_h2d_),
+                        "sync ev_prune_dyn_h2d", err_out)) {
+            return false;
+        }
+        prune_dyn_h2d_pending_ = false;
+    }
+    const int n = prune_dyn_ring_.take_pending(
+        h_prune_dyn_dst_, h_prune_dyn_src_, h_prune_dyn_gid_, prune_dyn_cap_);
+    if (n <= 0) return true;
+
+    const size_t nbytes = static_cast<size_t>(n) * sizeof(int32_t);
+    if (!check_cuda(cudaMemcpyAsync(d_prune_dyn_dst_, h_prune_dyn_dst_, nbytes,
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D prune_dyn_dst", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_prune_dyn_src_, h_prune_dyn_src_, nbytes,
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D prune_dyn_src", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_prune_dyn_gid_, h_prune_dyn_gid_, nbytes,
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D prune_dyn_gid", err_out)) {
+        return false;
+    }
+    if (ev_prune_dyn_h2d_ != nullptr) {
+        if (!check_cuda(cudaEventRecord(ev_prune_dyn_h2d_, stream_),
+                        "record ev_prune_dyn_h2d", err_out)) {
+            return false;
+        }
+        prune_dyn_h2d_pending_ = true;
+    }
+
+    const auto& hw = weights_->head_weight();
+    const DenseTensorView& eff_mk_head =
+        override_markov_head_.valid() ? override_markov_head_ : weights_->dspark().markov_head;
+    const __nv_bfloat16* mk_ptr =
+        (prune_d_mk_ > 0 && eff_mk_head.valid() && eff_mk_head.dtype == ds41::pack::DTYPE_BF16)
+            ? static_cast<const __nv_bfloat16*>(eff_mk_head.data)
+            : nullptr;
+    const int mk_rows = mk_ptr ? eff_mk_head.rows : 0;
+
+    return check_cuda(
+        ds41::dspark_vocab_prune::cuda::launch_prune_inject_dyn_oov(
+            static_cast<const __nv_bfloat16*>(hw.data), hw.rows,
+            mk_ptr, mk_rows, prune_mk_head_replicated_,
+            d_prune_dyn_src_, d_prune_dyn_dst_, d_prune_dyn_gid_,
+            n, prune_hidden_, prune_d_mk_,
+            d_prune_w4_, d_prune_s_bf16_,
+            d_prune_mk_i8_w_, d_prune_mk_i8_sc_,
+            d_prune_to_global_, d_prune_err_flag_, stream_),
+        "launch_prune_inject_dyn_oov", err_out);
+}
+
+bool Ds41Tp4Runtime::init_dspark_vocab_prune_cluster_agreed(
+    const std::vector<int32_t>& sorted_static_lut,
+    int dyn_cap_per_rank,
+    std::string* err_out,
+    bool* fatal_out
+) {
+    if (fatal_out) *fatal_out = false;
+    if (!initialized_ || !weights_ || !weights_->has_dspark()) {
+        if (err_out) *err_out = "vocab_prune requires initialized runtime with DSpark weights";
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    release_dspark_vocab_prune(false);
+
+    const auto& hw  = weights_->head_weight();
+    const auto& dsp = weights_->dspark();
+    const DenseTensorView& eff_mk_head =
+        override_markov_head_.valid() ? override_markov_head_ : dsp.markov_head;
+
+    const int W         = weights_->world_size();
+    const int my_rank   = weights_->rank();
+    const int V_local   = hw.rows;
+    const int vocab_off = weights_->head_vocab_offset();
+    const int H         = hw.cols;
+
+    ds41::dspark_vocab_prune::CyclicShardPlan plan{};
+    const bool plan_ok = ds41::dspark_vocab_prune::build_cyclic_shard_plan(
+        sorted_static_lut, my_rank, W, kVocabSize, V_local, vocab_off, V_local, dyn_cap_per_rank, plan);
+
+    const bool has_mk =
+        eff_mk_head.valid() &&
+        eff_mk_head.dtype == ds41::pack::DTYPE_BF16 &&
+        eff_mk_head.cols > 0 && ((eff_mk_head.cols & 7) == 0) &&
+        eff_mk_head.cols <= 512;
+    const int  D_mk = has_mk ? eff_mk_head.cols : 0;
+    const bool mk_replicated = has_mk && (eff_mk_head.rows >= kVocabSize);
+    const bool mk_shape_ok   = (!has_mk) || mk_replicated || (eff_mk_head.rows >= V_local);
+
+    const bool comm_ok = (W == 1) || (ds41::tp::sp_capable(W) && static_cast<bool>(comm_.allgather_bytes));
+    const bool pre_ok =
+        plan_ok &&
+        hw.valid() && hw.dtype == ds41::pack::DTYPE_BF16 &&
+        ds41::dspark_vocab_prune::shape_valid(plan.v_loc, H) &&
+        (plan.v_loc <= V_local) &&
+        mk_shape_ok && comm_ok;
+
+    // Temporary boot exchange buffers (peak 12.5 MiB/rank on TP4, always freed before return).
+    constexpr int chunk_cap = ds41::dspark_vocab_prune::kBootChunkCap;
+    int32_t*       d_tmp_src_idx = nullptr;
+    int32_t*       d_tmp_dst_idx = nullptr;
+    __nv_bfloat16* d_send_buf    = nullptr;
+    __nv_bfloat16* d_recv_buf    = nullptr;
+    auto free_temps = [&](bool preserve) noexcept {
+        if (!preserve) {
+            if (d_tmp_src_idx) cudaFree(d_tmp_src_idx);
+            if (d_tmp_dst_idx) cudaFree(d_tmp_dst_idx);
+            if (d_send_buf)    cudaFree(d_send_buf);
+            if (d_recv_buf)    cudaFree(d_recv_buf);
+        }
+        d_tmp_src_idx = nullptr;
+        d_tmp_dst_idx = nullptr;
+        d_send_buf    = nullptr;
+        d_recv_buf    = nullptr;
+    };
+
+    bool local_alloc_ok = pre_ok;
+    if (local_alloc_ok) {
+        auto alloc_d = [](auto** ptr, size_t bytes) -> bool {
+            return cudaMalloc(reinterpret_cast<void**>(ptr), bytes) == cudaSuccess;
+        };
+        auto alloc_dz = [](auto** ptr, size_t bytes) -> bool {
+            if (cudaMalloc(reinterpret_cast<void**>(ptr), bytes) != cudaSuccess) return false;
+            return cudaMemset(*ptr, 0, bytes) == cudaSuccess;
+        };
+        auto alloc_h = [](auto** ptr, size_t bytes) -> bool {
+            return cudaHostAlloc(reinterpret_cast<void**>(ptr), bytes, cudaHostAllocDefault) == cudaSuccess;
+        };
+
+        const size_t w4_bytes  = ds41::dspark_vocab_prune::weight_bytes(plan.v_loc, H);
+        const size_t s16_bytes = ds41::dspark_vocab_prune::scale_bf16_bytes(plan.v_loc, H);
+        const size_t lut_bytes = static_cast<size_t>(plan.v_loc) * sizeof(int32_t);
+        const size_t dyn_bytes = static_cast<size_t>(plan.dyn_cap) * sizeof(int32_t);
+
+        local_alloc_ok =
+            alloc_dz(&d_prune_w4_, w4_bytes) &&
+            alloc_dz(&d_prune_s_bf16_, s16_bytes) &&
+            alloc_d(&d_prune_to_global_, lut_bytes) &&
+            alloc_dz(&d_prune_dyn_dst_, dyn_bytes) &&
+            alloc_dz(&d_prune_dyn_src_, dyn_bytes) &&
+            alloc_dz(&d_prune_dyn_gid_, dyn_bytes) &&
+            alloc_dz(&d_prune_err_flag_, sizeof(uint32_t)) &&
+            alloc_h(&h_prune_dyn_dst_, dyn_bytes) &&
+            alloc_h(&h_prune_dyn_src_, dyn_bytes) &&
+            alloc_h(&h_prune_dyn_gid_, dyn_bytes) &&
+            (cudaEventCreateWithFlags(&ev_prune_dyn_h2d_, cudaEventDisableTiming) == cudaSuccess) &&
+            prune_dyn_ring_.init(plan) &&
+            alloc_d(&d_tmp_src_idx, static_cast<size_t>(chunk_cap) * sizeof(int32_t)) &&
+            alloc_d(&d_tmp_dst_idx, static_cast<size_t>(W) * static_cast<size_t>(chunk_cap) * sizeof(int32_t));
+
+        if (local_alloc_ok && has_mk) {
+            const size_t mk_w_bytes  = ds41::dspark_vocab_prune::mk_i8_bytes(plan.v_loc, D_mk);
+            const size_t mk_sc_bytes = static_cast<size_t>(plan.v_loc) * sizeof(float);
+            local_alloc_ok =
+                alloc_dz(&d_prune_mk_i8_w_, mk_w_bytes) &&
+                alloc_dz(&d_prune_mk_i8_sc_, mk_sc_bytes);
+        }
+        if (local_alloc_ok && W > 1) {
+            const size_t send_bytes =
+                static_cast<size_t>(chunk_cap) * static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+            const size_t recv_bytes = static_cast<size_t>(W) * send_bytes;
+            local_alloc_ok =
+                alloc_dz(&d_send_buf, send_bytes) &&
+                alloc_dz(&d_recv_buf, recv_bytes);
+        }
+        if (local_alloc_ok) {
+            local_alloc_ok =
+                (cudaMemcpyAsync(d_prune_to_global_, plan.local_to_global.data(), lut_bytes,
+                                 cudaMemcpyHostToDevice, stream_) == cudaSuccess) &&
+                (cudaStreamSynchronize(stream_) == cudaSuccess);
+        }
+        if (!local_alloc_ok) {
+            (void)cudaGetLastError();
+            free_temps(false);
+            release_dspark_vocab_prune(false);
+        }
+    }
+
+    if (W > 1) {
+        bool all_alloc_ok = false;
+        if (!vote_all_ranks(local_alloc_ok, &all_alloc_ok)) {
+            free_temps(false);
+            release_dspark_vocab_prune(false);
+            if (fatal_out) *fatal_out = true;
+            if (err_out) *err_out = "vocab_prune boot allocation vote transport failed";
+            return false;
+        }
+        if (!local_alloc_ok || !all_alloc_ok) {
+            free_temps(false);
+            release_dspark_vocab_prune(false);
+            if (err_out && err_out->empty()) {
+                *err_out = "vocab_prune disabled at boot (shape/OOM vote rejected)";
+            }
+            return false;
+        }
+    } else if (!local_alloc_ok) {
+        free_temps(false);
+        release_dspark_vocab_prune(false);
+        if (err_out && err_out->empty()) *err_out = "vocab_prune boot allocation/shape failed";
+        return false;
+    }
+
+    // Boot chunked exchange & quantization (rank-major allgather_bytes, peak temp 12.5 MiB/rank).
+    size_t max_owner_rows = 0u;
+    for (int owner = 0; owner < W; ++owner) {
+        max_owner_rows = std::max(max_owner_rows, plan.src_by_owner[static_cast<size_t>(owner)].size());
+    }
+
+    bool xfer_ok = true;
+    std::vector<int32_t> h_dst_batch(static_cast<size_t>(W) * static_cast<size_t>(chunk_cap), -1);
+
+    if (W == 1) {
+        const auto& src0 = plan.src_by_owner[0];
+        const auto& dst0 = plan.dst_by_owner[0];
+        for (size_t off = 0u; off < src0.size() && xfer_ok; off += static_cast<size_t>(chunk_cap)) {
+            const int chunk = static_cast<int>(std::min<size_t>(chunk_cap, src0.size() - off));
+            const size_t ib = static_cast<size_t>(chunk) * sizeof(int32_t);
+            xfer_ok =
+                (cudaMemcpyAsync(d_tmp_src_idx, src0.data() + off, ib, cudaMemcpyHostToDevice, stream_) == cudaSuccess) &&
+                (cudaMemcpyAsync(d_tmp_dst_idx, dst0.data() + off, ib, cudaMemcpyHostToDevice, stream_) == cudaSuccess) &&
+                (ds41::dspark_vocab_prune::cuda::launch_prune_scatter_quant_mxfp4_bf16sc(
+                     static_cast<const __nv_bfloat16*>(hw.data), V_local,
+                     d_tmp_src_idx, d_tmp_dst_idx, chunk, H,
+                     d_prune_w4_, d_prune_s_bf16_, d_prune_err_flag_, stream_) == cudaSuccess) &&
+                (cudaStreamSynchronize(stream_) == cudaSuccess);
+        }
+    } else {
+        for (size_t off = 0u; off < max_owner_rows; off += static_cast<size_t>(chunk_cap)) {
+            const int chunk = static_cast<int>(std::min<size_t>(chunk_cap, max_owner_rows - off));
+            const auto& my_src = plan.src_by_owner[static_cast<size_t>(my_rank)];
+            const int my_n = (off < my_src.size())
+                ? static_cast<int>(std::min<size_t>(chunk, my_src.size() - off))
+                : 0;
+            if (xfer_ok && my_n > 0) {
+                if (cudaMemcpyAsync(d_tmp_src_idx, my_src.data() + off,
+                                    static_cast<size_t>(my_n) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                    ds41::dspark_vocab_prune::cuda::launch_prune_gather_rows(
+                        static_cast<const __nv_bfloat16*>(hw.data), V_local,
+                        d_tmp_src_idx, my_n, H, d_send_buf, stream_) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    xfer_ok = false;
+                }
+            }
+            const size_t chunk_bytes =
+                static_cast<size_t>(chunk) * static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+            if (!run_sp_allgather_bytes(d_send_buf, d_recv_buf, chunk_bytes, stream_, err_out)) {
+                const bool sync_ok = (cudaStreamSynchronize(stream_) == cudaSuccess);
+                if (!sync_ok) mark_teardown_quarantined();
+                free_temps(!sync_ok);
+                release_dspark_vocab_prune(!sync_ok);
+                if (fatal_out) *fatal_out = true;
+                return false;
+            }
+            if (!xfer_ok) continue;
+            for (int owner = 0; owner < W; ++owner) {
+                const auto& ow_dst = plan.dst_by_owner[static_cast<size_t>(owner)];
+                const int ow_n = (off < ow_dst.size())
+                    ? static_cast<int>(std::min<size_t>(chunk, ow_dst.size() - off))
+                    : 0;
+                int32_t* h_slice = h_dst_batch.data() + static_cast<size_t>(owner) * static_cast<size_t>(chunk_cap);
+                if (ow_n > 0) {
+                    std::memcpy(h_slice, ow_dst.data() + off, static_cast<size_t>(ow_n) * sizeof(int32_t));
+                }
+            }
+            if (cudaMemcpyAsync(d_tmp_dst_idx, h_dst_batch.data(),
+                                h_dst_batch.size() * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                (void)cudaGetLastError();
+                xfer_ok = false;
+                continue;
+            }
+            for (int owner = 0; owner < W; ++owner) {
+                const auto& ow_dst = plan.dst_by_owner[static_cast<size_t>(owner)];
+                const int ow_n = (off < ow_dst.size())
+                    ? static_cast<int>(std::min<size_t>(chunk, ow_dst.size() - off))
+                    : 0;
+                if (ow_n <= 0) continue;
+                const __nv_bfloat16* owner_ptr =
+                    d_recv_buf + static_cast<size_t>(owner) * static_cast<size_t>(chunk) * static_cast<size_t>(H);
+                const int32_t* owner_dst =
+                    d_tmp_dst_idx + static_cast<size_t>(owner) * static_cast<size_t>(chunk_cap);
+                if (ds41::dspark_vocab_prune::cuda::launch_prune_scatter_quant_mxfp4_bf16sc(
+                        owner_ptr, chunk, nullptr, owner_dst, ow_n, H,
+                        d_prune_w4_, d_prune_s_bf16_, d_prune_err_flag_, stream_) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    xfer_ok = false;
+                    break;
+                }
+            }
+            if (xfer_ok && cudaStreamSynchronize(stream_) != cudaSuccess) {
+                (void)cudaGetLastError();
+                xfer_ok = false;
+            }
+        }
+    }
+
+    // Quantize Markov-256 INT8 pruned head (local single kernel when replicated; chunked AG when sharded).
+    if (has_mk) {
+        if (mk_replicated) {
+            if (xfer_ok) {
+                xfer_ok =
+                    (ds41::dspark_vocab_prune::cuda::launch_prune_scatter_quant_mk_i8(
+                         static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
+                         d_prune_to_global_, nullptr, plan.v_static_loc, D_mk,
+                         d_prune_mk_i8_w_, d_prune_mk_i8_sc_, stream_) == cudaSuccess);
+            }
+        } else if (W == 1) {
+            const auto& src0 = plan.src_by_owner[0];
+            const auto& dst0 = plan.dst_by_owner[0];
+            for (size_t off = 0u; off < src0.size() && xfer_ok; off += static_cast<size_t>(chunk_cap)) {
+                const int chunk = static_cast<int>(std::min<size_t>(chunk_cap, src0.size() - off));
+                const size_t ib = static_cast<size_t>(chunk) * sizeof(int32_t);
+                xfer_ok =
+                    (cudaMemcpyAsync(d_tmp_src_idx, src0.data() + off, ib, cudaMemcpyHostToDevice, stream_) == cudaSuccess) &&
+                    (cudaMemcpyAsync(d_tmp_dst_idx, dst0.data() + off, ib, cudaMemcpyHostToDevice, stream_) == cudaSuccess) &&
+                    (ds41::dspark_vocab_prune::cuda::launch_prune_scatter_quant_mk_i8(
+                         static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
+                         d_tmp_src_idx, d_tmp_dst_idx, chunk, D_mk,
+                         d_prune_mk_i8_w_, d_prune_mk_i8_sc_, stream_) == cudaSuccess) &&
+                    (cudaStreamSynchronize(stream_) == cudaSuccess);
+            }
+        } else {
+            for (size_t off = 0u; off < max_owner_rows; off += static_cast<size_t>(chunk_cap)) {
+                const int chunk = static_cast<int>(std::min<size_t>(chunk_cap, max_owner_rows - off));
+                const auto& my_src = plan.src_by_owner[static_cast<size_t>(my_rank)];
+                const int my_n = (off < my_src.size())
+                    ? static_cast<int>(std::min<size_t>(chunk, my_src.size() - off))
+                    : 0;
+                if (xfer_ok && my_n > 0) {
+                    if (cudaMemcpyAsync(d_tmp_src_idx, my_src.data() + off,
+                                        static_cast<size_t>(my_n) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                        ds41::dspark_vocab_prune::cuda::launch_prune_gather_rows(
+                            static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
+                            d_tmp_src_idx, my_n, D_mk, d_send_buf, stream_) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        xfer_ok = false;
+                    }
+                }
+                const size_t chunk_bytes =
+                    static_cast<size_t>(chunk) * static_cast<size_t>(D_mk) * sizeof(__nv_bfloat16);
+                if (!run_sp_allgather_bytes(d_send_buf, d_recv_buf, chunk_bytes, stream_, err_out)) {
+                    const bool sync_ok = (cudaStreamSynchronize(stream_) == cudaSuccess);
+                    if (!sync_ok) mark_teardown_quarantined();
+                    free_temps(!sync_ok);
+                    release_dspark_vocab_prune(!sync_ok);
+                    if (fatal_out) *fatal_out = true;
+                    return false;
+                }
+                if (!xfer_ok) continue;
+                for (int owner = 0; owner < W; ++owner) {
+                    const auto& ow_dst = plan.dst_by_owner[static_cast<size_t>(owner)];
+                    const int ow_n = (off < ow_dst.size())
+                        ? static_cast<int>(std::min<size_t>(chunk, ow_dst.size() - off))
+                        : 0;
+                    int32_t* h_slice = h_dst_batch.data() + static_cast<size_t>(owner) * static_cast<size_t>(chunk_cap);
+                    if (ow_n > 0) {
+                        std::memcpy(h_slice, ow_dst.data() + off, static_cast<size_t>(ow_n) * sizeof(int32_t));
+                    }
+                }
+                if (cudaMemcpyAsync(d_tmp_dst_idx, h_dst_batch.data(),
+                                    h_dst_batch.size() * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    xfer_ok = false;
+                    continue;
+                }
+                for (int owner = 0; owner < W; ++owner) {
+                    const auto& ow_dst = plan.dst_by_owner[static_cast<size_t>(owner)];
+                    const int ow_n = (off < ow_dst.size())
+                        ? static_cast<int>(std::min<size_t>(chunk, ow_dst.size() - off))
+                        : 0;
+                    if (ow_n <= 0) continue;
+                    const __nv_bfloat16* owner_ptr =
+                        d_recv_buf + static_cast<size_t>(owner) * static_cast<size_t>(chunk) * static_cast<size_t>(D_mk);
+                    const int32_t* owner_dst =
+                        d_tmp_dst_idx + static_cast<size_t>(owner) * static_cast<size_t>(chunk_cap);
+                    if (ds41::dspark_vocab_prune::cuda::launch_prune_scatter_quant_mk_i8(
+                            owner_ptr, chunk, nullptr, owner_dst, ow_n, D_mk,
+                            d_prune_mk_i8_w_, d_prune_mk_i8_sc_, stream_) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        xfer_ok = false;
+                        break;
+                    }
+                }
+                if (xfer_ok && cudaStreamSynchronize(stream_) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    xfer_ok = false;
+                }
+            }
+        }
+    }
+
+    uint32_t h_err_flag = 1u;
+    if (xfer_ok) {
+        xfer_ok =
+            (cudaMemcpyAsync(&h_err_flag, d_prune_err_flag_, sizeof(uint32_t),
+                             cudaMemcpyDeviceToHost, stream_) == cudaSuccess) &&
+            (cudaStreamSynchronize(stream_) == cudaSuccess);
+    }
+    const bool final_sync_ok = (cudaStreamSynchronize(stream_) == cudaSuccess);
+    if (!final_sync_ok) mark_teardown_quarantined();
+    free_temps(!final_sync_ok);
+
+    const bool comm_healthy = !comm_.check_fault || comm_.check_fault();
+    const bool local_quant_ok = final_sync_ok && xfer_ok && (h_err_flag == 0u) && comm_healthy;
+    if (W > 1) {
+        bool all_quant_ok = false;
+        if (!vote_all_ranks(local_quant_ok, &all_quant_ok)) {
+            release_dspark_vocab_prune(!final_sync_ok);
+            if (fatal_out) *fatal_out = true;
+            if (err_out) *err_out = "vocab_prune post-quant vote transport failed";
+            return false;
+        }
+        if (!local_quant_ok || !all_quant_ok) {
+            release_dspark_vocab_prune(!final_sync_ok);
+            if (err_out && err_out->empty()) {
+                *err_out = (h_err_flag != 0u)
+                    ? "vocab_prune rejected non-finite BF16 head weight"
+                    : "vocab_prune boot quantization failed";
+            }
+            return false;
+        }
+    } else if (!local_quant_ok) {
+        release_dspark_vocab_prune(!final_sync_ok);
+        if (err_out && err_out->empty()) {
+            *err_out = (h_err_flag != 0u)
+                ? "vocab_prune rejected non-finite BF16 head weight"
+                : "vocab_prune boot quantization failed";
+        }
+        return false;
+    }
+
+    prune_v_static_loc_       = plan.v_static_loc;
+    prune_v_loc_              = plan.v_loc;
+    prune_dyn_cap_            = plan.dyn_cap;
+    prune_hidden_             = H;
+    prune_d_mk_               = D_mk;
+    prune_mk_head_replicated_ = has_mk && mk_replicated;
+    prune_head_src_           = hw.data;
+    prune_mk_head_src_        = has_mk ? eff_mk_head.data : nullptr;
+    dspark_vocab_prune_ready_ = true;
+    invalidate_dspark_body_graphs();
+
+    const double build_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double total_mib =
+        static_cast<double>(
+            ds41::dspark_vocab_prune::weight_bytes(plan.v_loc, H) +
+            ds41::dspark_vocab_prune::scale_bf16_bytes(plan.v_loc, H) +
+            (has_mk ? (ds41::dspark_vocab_prune::mk_i8_bytes(plan.v_loc, D_mk) +
+                       static_cast<size_t>(plan.v_loc) * sizeof(float))
+                    : size_t{0u}) +
+            static_cast<size_t>(plan.v_loc) * sizeof(int32_t)) /
+        (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[ds41_tp4] rank=%d DS41_DSPARK_VOCAB_PRUNE=1 READY "
+                 "(static_glob=%zu, v_static=%d, dyn_cap=%d, v_loc=%d, mk_i8=%d, mk_rep=%d, %.2f MiB, %.1f ms)\n",
+                 my_rank, sorted_static_lut.size(), plan.v_static_loc, plan.dyn_cap, plan.v_loc,
+                 has_mk ? 1 : 0, prune_mk_head_replicated_ ? 1 : 0, total_mib, build_ms);
     return true;
 }
 
