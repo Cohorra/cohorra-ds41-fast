@@ -320,9 +320,11 @@ void test_decode_graph_cache_logic() {
     REQUIRE(!is_canonical_decode_bucket(97));
     REQUIRE(next_canonical_decode_bucket(7) == 7);
     REQUIRE(next_canonical_decode_bucket(9) == 12);
-    REQUIRE(next_canonical_decode_bucket(65) == 80);
+    REQUIRE(next_canonical_decode_bucket(65) == 72);
+    REQUIRE(next_canonical_decode_bucket(73) == 80);
     REQUIRE(next_canonical_decode_bucket(81) == 96);
-    REQUIRE(next_canonical_decode_bucket(97) == 128);
+    REQUIRE(next_canonical_decode_bucket(97) == 112);
+    REQUIRE(next_canonical_decode_bucket(113) == 128);
 
     // 3b. Gate predicate checks
     DecodeGraphGateInput gin{};
@@ -1278,6 +1280,43 @@ void test_p12b_dspark_ring_graph_and_short_idx_skip() {
     std::printf("[PASS] test_p12b_dspark_ring_graph_and_short_idx_skip (reduce4 tie-break parity, 16B-4096B byte AG, caps, short_idx_skip, DsparkFullGraphKey)\n");
 }
 
+void test_graph_pressure_eviction() {
+    ::unsetenv("DS41_GRAPH_FREE_FLOOR_MIB");
+    ::unsetenv("DS41_GRAPH_MIN_KEEP");
+    REQUIRE(env_graph_free_floor_mib() == 5120ULL);
+    REQUIRE(env_graph_min_keep() == 32u);
+    ::setenv("DS41_GRAPH_FREE_FLOOR_MIB", "0", 1);
+    REQUIRE(env_graph_free_floor_mib() == 0ULL);
+    ::setenv("DS41_GRAPH_FREE_FLOOR_MIB", "6144", 1);
+    REQUIRE(env_graph_free_floor_mib() == 6144ULL);
+    ::unsetenv("DS41_GRAPH_FREE_FLOOR_MIB");
+
+    int destroyed = 0;
+    auto dtor = [&destroyed](int h) noexcept { if (h > 0) ++destroyed; };
+    DecodeGraphCacheT<int, decltype(dtor)> cache(dtor, /*max_entries=*/16u);
+    for (int m = 1; m <= 6; ++m) {
+        DecodeGraphKey k{};
+        k.M = m;
+        k.generation = cache.generation();
+        cache.insert(k, m);
+    }
+    // Add 2 non-canonical entries (M = 11, 13)
+    for (int m : {11, 13}) {
+        DecodeGraphKey k{};
+        k.M = m;
+        k.generation = cache.generation();
+        cache.insert(k, 100 + m);
+    }
+    REQUIRE(cache.size() == 8u);
+    // Evict up to 2 while keeping min_keep = 6 -> should drop the 2 non-canonical entries first.
+    REQUIRE(cache.evict_under_pressure(2u, 6u) == 2u);
+    REQUIRE(cache.size() == 6u && destroyed == 2);
+    // At min_keep, further pressure eviction is a no-op.
+    REQUIRE(cache.evict_under_pressure(2u, 6u) == 0u);
+    REQUIRE(cache.size() == 6u && destroyed == 2);
+    std::printf("[PASS] test_graph_pressure_eviction\n");
+}
+
 } // namespace
 
 int main() {
@@ -1293,6 +1332,7 @@ int main() {
     test_p12a_three_segment_engram_decode_graph();
     test_three_rank_argmax_and_merge_gate();
     test_p12b_dspark_ring_graph_and_short_idx_skip();
+    test_graph_pressure_eviction();
     std::printf("=== ALL PASS 6A HOST TESTS PASSED (0-ULP EXACT) ===\n");
     return 0;
 }

@@ -315,6 +315,46 @@ struct Golden {
     uint64_t digest;
 };
 constexpr Golden kGolden4[] = {
+#if DS41_GPU_DIRECT_RING_SLOTS == 5
+    {"two-sided ar_f32", 0xb72f757d49e2eeceull},
+    {"two-sided ar_bf16", 0xed396b06aa784003ull},
+    {"two-sided ag_bf16", 0x9fa3cff9bc76391cull},
+    {"two-sided rs", 0xafc48277a7595c0eull},
+    {"two-sided ag_bytes", 0xc79141157a6e0b01ull},
+    {"two-sided bcast", 0x516431d9af35a58cull},
+    {"two-sided a2a", 0xe15cfc5ac199f098ull},
+    {"two-sided ag_fp8", 0xe554a9290e786031ull},
+    {"two-sided rsag", 0x2e9fc460b6374217ull},
+    {"two-sided ring4 ar_f32", 0x29a2304b9d87a725ull},
+    {"two-sided ring4 ar_bf16", 0x2e6f2c9ab6f9d6aaull},
+    {"two-sided ring4 ag_bf16", 0xa7bf0ca4463d701dull},
+    {"two-sided ring4 rs", 0x4a99ffc39949d472ull},
+    {"two-sided ring4 ag_bytes", 0xb65a6a6fcc4b7cfbull},
+    {"two-sided ring4 bcast", 0x1bd1270331b0ed1full},
+    {"two-sided ring4 a2a", 0x3f5265385aa91d5bull},
+    {"two-sided ring4 ag_fp8", 0x33ec07079d7d97c5ull},
+    {"two-sided ring4 rsag", 0xc6007f3291c7c066ull},
+    {"direct ar_f32", 0xa1177c2c80f485d1ull},
+    {"direct ar_bf16", 0xe79764c78704eb9eull},
+    {"direct ag_bf16", 0xccf3cc735ae816bdull},
+    {"direct rs", 0x3a87c5e54d8ee360ull},
+    {"direct ag_bytes", 0x93d1f5459f774d28ull},
+    {"direct bcast", 0x66330b6b48d961a5ull},
+    {"direct a2a", 0xdef5807bfb0b069cull},
+    {"direct ag_fp8", 0x58f424cdec34d87eull},
+    {"direct rsag", 0x738a95ab04014869ull},
+    {"direct ring4 ar_f32", 0x52154abba6d429b0ull},
+    {"direct ring4 ar_bf16", 0xaa6c647ac5fc9a81ull},
+    {"direct ring4 ag_bf16", 0xe083577f87b562f6ull},
+    {"direct ring4 rs", 0x232c6064387934faull},
+    {"direct ring4 ag_bytes", 0x951bd1c6eab79d29ull},
+    {"direct ring4 bcast", 0xab384805de1e725full},
+    {"direct ring4 a2a", 0xffd43186fcffb32eull},
+    {"direct ring4 ag_fp8", 0x2b4ddb3186cd3f98ull},
+    {"direct ring4 rsag", 0x28406084b784abeeull},
+    {"two-sided rejected", 0xa688628ae9f8a77dull},
+    {"direct rejected", 0xfb27cdae6b3ef87full},
+#else
     {"two-sided ar_f32", 0xa8b6b09b451b29aeull},
     {"two-sided ar_bf16", 0x03d629fd45905e27ull},
     {"two-sided ag_bf16", 0xcac0a6dda17a9108ull},
@@ -353,6 +393,7 @@ constexpr Golden kGolden4[] = {
     {"direct ring4 rsag", 0x9ac13bb094b3e4b1ull},
     {"two-sided rejected", 0xa688628ae9f8a77dull},
     {"direct rejected", 0xfb27cdae6b3ef87full},
+#endif
 };
 constexpr size_t kGoldenOps = 1404, kGoldenCalls = 24774, kGoldenRejected = 800;
 

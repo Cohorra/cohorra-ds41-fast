@@ -444,7 +444,7 @@ inline bool ring_host_bcast_root0_bytes(
         : ds41::comm::ring_peer_index(static_cast<int>(ctrl->self_rank), 0, world);
 
     uint32_t chunks = 0u;
-    uint64_t pending_root_seqs[ds41::comm::kGpuDirectRingSlots]{0ull, 0ull, 0ull};
+    uint64_t pending_root_seqs[ds41::comm::kGpuDirectRingSlots]{};
     uint32_t pending_root_cnt = 0u;
     for (size_t off = 0u; off < total_bytes; off += chunk_cap_bytes) {
         const size_t cnt = std::min(chunk_cap_bytes, total_bytes - off);
@@ -474,7 +474,7 @@ inline bool ring_host_bcast_root0_bytes(
             const ds41::comm::GpuDirectRingSlot& check_slot =
                 ctrl->slots[ds41::comm::ring_slot_index(next_seq, ctrl->initial_seq)];
             if (cnt > check_slot.rx_capacity_bytes || !check_slot.rx_buf[pidx_from_root0]) {
-                ds41::comm::ring_host_or_release_u32(&ctrl->fault, ds41::comm::kRingStatusInvalidBounds);
+                ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusInvalidBounds);
                 if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
                 return false;
             }

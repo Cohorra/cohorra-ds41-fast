@@ -53,6 +53,9 @@
 #include <vector>
 
 #include <cuda_bf16.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace ds41::sparknet_bridge {
 
@@ -213,8 +216,13 @@ public:
         host_slot_bytes_ = kDefaultHostSlotBytes;
         single_lane_max_bytes_ = 24576u;
         if (const char* esl = std::getenv("DS41_SPARKNET_SINGLE_LANE_MAX_BYTES"); esl && esl[0] != '\0') {
-            unsigned long long v = std::strtoull(esl, nullptr, 10);
-            if (v <= 1048576ull) single_lane_max_bytes_ = static_cast<uint32_t>(v);
+            const unsigned long long v = std::strtoull(esl, nullptr, 10);
+            if (std::strspn(esl, "0123456789") == std::strlen(esl) && v <= 1048576ull) {
+                single_lane_max_bytes_ = static_cast<uint32_t>(v);
+            } else {
+                std::fprintf(stderr, "[ds41_sparknet] rank=%d WARNING: DS41_SPARKNET_SINGLE_LANE_MAX_BYTES='%s' is not a number up to 1048576, using %u\n",
+                             rank, esl, single_lane_max_bytes_);
+            }
         }
 
         const char* hca_ptrs[SPARKNET_ROCE_MAX_LOCAL_HCAS] = {nullptr};
@@ -315,13 +323,24 @@ public:
         host_recv_off_ = host_layout[0];
         host_send_off_ = host_layout[2];
         host_region_bytes_ = host_layout[4];
-        if (::posix_memalign(&host_region_, 65536u, static_cast<size_t>(host_region_bytes_)) != 0 ||
+        size_t host_align = 65536u;
+        size_t host_alloc_bytes = static_cast<size_t>(host_region_bytes_);
+        if (host_alloc_bytes >= (2u << 20)) {
+            host_align = 2u << 20;
+            host_alloc_bytes = (host_alloc_bytes + host_align - 1u) & ~(host_align - 1u);
+        }
+        if (::posix_memalign(&host_region_, host_align, host_alloc_bytes) != 0 ||
             !host_region_) {
             err_out = "posix_memalign(host_region) failed";
             shutdown();
             return false;
         }
-        std::memset(host_region_, 0, static_cast<size_t>(host_region_bytes_));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (host_alloc_bytes >= (2u << 20)) {
+            (void)::madvise(host_region_, host_alloc_bytes, MADV_HUGEPAGE);
+        }
+#endif
+        std::memset(host_region_, 0, host_alloc_bytes);
         auto* host_ctrl = reinterpret_cast<uint32_t*>(
             static_cast<uint8_t*>(host_region_) + host_layout[3]);
         host_ctrl[SPARKNET_ROCE_CTRL_TIMEOUT_WORD] = static_cast<uint32_t>(kDefaultTimeoutUs);

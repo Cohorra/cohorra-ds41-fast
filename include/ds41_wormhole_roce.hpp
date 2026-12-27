@@ -74,9 +74,41 @@ namespace ds41::wormhole {
 // ============================================================================
 inline constexpr uint32_t kWormholeWorldSize      = ds41::comm::kGpuDirectRingWorldSize; // 4
 inline constexpr uint32_t kWormholePeers          = ds41::comm::kGpuDirectRingPeers;     // 3
-inline constexpr uint32_t kWormholeSlots          = ds41::comm::kGpuDirectRingSlots;     // 3
+inline constexpr uint32_t kWormholeSlots          = ds41::comm::kGpuDirectRingSlots;
 inline constexpr size_t   kWormholeCacheLine      = ds41::comm::kGpuDirectRingCacheLine; // 128
 inline constexpr size_t   kWormholePageAlign      = ds41::comm::kGpuDirectRingPageAlign; // 4096
+
+// Opt-in decode stall mitigation switch (`DS41_A3_PDL_SIDE_WORMHOLE`, default OFF = 0): PDL launch-before-wait in Wormhole
+// wait kernels + side-stream `wormhole_begin_op` overlapping `wo_a` on `s_aux_`.
+inline constexpr bool parse_a3_pdl_side_wormhole(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_a3_pdl_side_wormhole() noexcept {
+    static const bool on = parse_a3_pdl_side_wormhole(std::getenv("DS41_A3_PDL_SIDE_WORMHOLE"));
+    return on;
+}
+// Opt-in single-sysfence AllReduce switch (`DS41_AR_FENCE1`, default OFF = 0): GPU-scope __threadfence()
+// before atom.acq_rel.gpu CTA arrival; single last-CTA __threadfence_system() + st.release.sys.
+inline constexpr bool parse_ar_fence1(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_ar_fence1() noexcept {
+    static const bool on = parse_ar_fence1(std::getenv("DS41_AR_FENCE1"));
+    return on;
+}
+// Safe gating for side-stream `wormhole_begin_op` on `s_aux_`:
+// MUST require `!aux_stream_used` so `wormhole_begin_op` NEVER queues behind
+// unjoined paced `attn_window_l2pf` work on `s_aux_` and stalls `wo_b`!
+inline constexpr bool can_use_side_stream_wormhole_begin(
+    bool a3_flag_enabled,
+    bool aux_stream_used,
+    bool has_aux_stream,
+    bool has_fork_event,
+    bool has_done_event
+) noexcept {
+    return a3_flag_enabled && (!aux_stream_used) &&
+           has_aux_stream && has_fork_event && has_done_event;
+}
 
 inline constexpr int      kWormholeHiddenSize     = ds41::kHiddenSize;                   // 5120
 inline constexpr int      kWormholeNumWaves       = 4;
@@ -428,6 +460,7 @@ struct WormholeEpilogueSink {
     ds41::comm::GpuDirectRingOp        direct_mr_op    = ds41::comm::GpuDirectRingOp::NONE;
     uint32_t                           direct_mr_flags = 0u;
     bool                               direct_mr_1wave = false;
+    bool                               ar_fence1       = false; // fits in tail padding (sizeof == 40)
 };
 static_assert(std::is_standard_layout<WormholeEpilogueSink>::value,
               "WormholeEpilogueSink must be standard-layout");
@@ -527,11 +560,12 @@ inline uint64_t wh_fnv1a_mix(uint64_t h, uint64_t v) noexcept {
 }
 
 inline uint64_t wh_encode_wr_id(uint32_t slot_idx, uint64_t seq) noexcept {
-    return (static_cast<uint64_t>(slot_idx & 0x3u) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
+    static_assert(kWormholeSlots <= 16u, "WR ID carries 4-bit slot index in bits [60..63]");
+    return (static_cast<uint64_t>(slot_idx & 0xFu) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
 }
 
 inline uint32_t wh_decode_wr_slot(uint64_t wr_id) noexcept {
-    return static_cast<uint32_t>((wr_id >> 60) & 0x3ull);
+    return static_cast<uint32_t>((wr_id >> 60) & 0xFull);
 }
 
 inline uint64_t wh_decode_wr_seq(uint64_t wr_id) noexcept {
@@ -852,7 +886,11 @@ struct WormholeProxyConfig {
 
 class WormholeRoceProxy {
 public:
-    WormholeRoceProxy() = default;
+    WormholeRoceProxy() {
+        for (uint32_t s = 0u; s < kWormholeSlots; ++s) {
+            slot_posting_complete_[s] = true;
+        }
+    }
     ~WormholeRoceProxy() { stop(); }
 
     WormholeRoceProxy(const WormholeRoceProxy&) = delete;
@@ -957,7 +995,7 @@ private:
                 if (peer_rail_pending_[k][rail] == 0u) continue;
                 const int n = transport_->poll_direct_send_cq(peer, rail, wr_ids, 32);
                 if (n < 0) {
-                    ds41::comm::ring_host_or_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
+                    ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                     return false;
                 }
                 for (int i = 0; i < n; ++i) {
@@ -968,7 +1006,7 @@ private:
                         peer_rail_pending_[k][rail] == 0u ||
                         total_pending_sends_ == 0u ||
                         wr_seq != (slot_pending_seq_[sidx] & 0x0FFFFFFFFFFFFFFFull)) {
-                        ds41::comm::ring_host_or_release_u32(
+                        ds41::comm::ring_host_latch_fault_release_u32(
                             &ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                         return false;
                     }
@@ -997,7 +1035,7 @@ private:
                 return false;
             }
             if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > dl) {
-                ds41::comm::ring_host_or_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTimeout);
+                ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTimeout);
                 return false;
             }
             ds41::comm::ring_cpu_pause();
@@ -1488,7 +1526,7 @@ private:
                 slot.status = st;
                 if (st != ds41::comm::kRingStatusOk) {
                     fault_count_.fetch_add(1u, std::memory_order_relaxed);
-                    ds41::comm::ring_host_or_release_u32(&ctrl_->fault, st);
+                    ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, st);
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
                     ds41::comm::ring_host_store_release(&slot.send_done_seq, expected_seq);
@@ -1544,9 +1582,9 @@ private:
     WormholeProxyConfig         cfg_{};
     bool                        direct_mr_active_ = false;
 
-    uint32_t slot_pending_sends_[kWormholeSlots]{0u, 0u, 0u};
-    bool     slot_posting_complete_[kWormholeSlots]{true, true, true};
-    uint64_t slot_pending_seq_[kWormholeSlots]{0ull, 0ull, 0ull};
+    uint32_t slot_pending_sends_[kWormholeSlots]{};
+    bool     slot_posting_complete_[kWormholeSlots]{};
+    uint64_t slot_pending_seq_[kWormholeSlots]{};
     uint32_t peer_rail_pending_[kWormholePeers][2]{{0u, 0u}, {0u, 0u}, {0u, 0u}};
     uint32_t total_pending_sends_ = 0u;
 

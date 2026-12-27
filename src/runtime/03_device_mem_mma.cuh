@@ -236,15 +236,35 @@ __global__ void rt_sp_unpack_moe_ag_kernel(
             fp8_4[m * 320u + col] = v;
         } else if (col < 330u) {
             sc_4[m * 10u + (col - 320u)] = v;
-        } else {
-            uint32_t* ep = reinterpret_cast<uint32_t*>(eids_full + m * 6u);
+        } else if (col == 330u) {
+            // Bug #39 guard: validate all 6 expert IDs in [0, kNumRoutedExperts) and pairwise distinct;
+            // on ring fault (corrupt/stale/zeroed row), substitute {0..5} with zero weights so W2's
+            // 6-part arrival loop finishes cleanly instead of spinning forever.
+            const uint4 v0 = v;
+            const uint4 v1 = src_4[m * ru4 + 331u];
+            const uint4 v2 = src_4[m * ru4 + 332u];
+            int32_t e[6] = {
+                static_cast<int32_t>(v0.x), static_cast<int32_t>(v0.y),
+                static_cast<int32_t>(v0.z), static_cast<int32_t>(v0.w),
+                static_cast<int32_t>(v1.x), static_cast<int32_t>(v1.y)
+            };
+            bool ok = true;
+            #pragma unroll
+            for (int a = 0; a < 6; ++a) {
+                if (e[a] < 0 || e[a] >= kNumRoutedExperts) ok = false;
+                #pragma unroll
+                for (int b = a + 1; b < 6; ++b) {
+                    if (e[a] == e[b]) ok = false;
+                }
+            }
+            int32_t* ep = eids_full + m * 6u;
             uint32_t* rp = reinterpret_cast<uint32_t*>(rw_full + m * 6u);
-            if (col == 330u) {
-                ep[0] = v.x; ep[1] = v.y; ep[2] = v.z; ep[3] = v.w;
-            } else if (col == 331u) {
-                ep[4] = v.x; ep[5] = v.y; rp[0] = v.z; rp[1] = v.w;
+            if (ok) {
+                ep[0] = e[0]; ep[1] = e[1]; ep[2] = e[2]; ep[3] = e[3]; ep[4] = e[4]; ep[5] = e[5];
+                rp[0] = v1.z; rp[1] = v1.w; rp[2] = v2.x; rp[3] = v2.y; rp[4] = v2.z; rp[5] = v2.w;
             } else {
-                rp[2] = v.x; rp[3] = v.y; rp[4] = v.z; rp[5] = v.w;
+                ep[0] = 0; ep[1] = 1; ep[2] = 2; ep[3] = 3; ep[4] = 4; ep[5] = 5;
+                rp[0] = 0u; rp[1] = 0u; rp[2] = 0u; rp[3] = 0u; rp[4] = 0u; rp[5] = 0u;
             }
         }
     }

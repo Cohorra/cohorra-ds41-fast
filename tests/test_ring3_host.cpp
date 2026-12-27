@@ -341,7 +341,7 @@ void test_setup_bounds() {
     c.world_size = 3;
     CHECK(slab.allocate_ring_slab(c), "world 3");
     for (const auto& s : slab.control_host()->slots) CHECK(s.rx_buf[1] && !s.rx_buf[2], "TP3 has two rx buffers");
-    CHECK(slab.control_host()->slab_bytes == bytes4 - 3u * 4096u, "one rx buffer less per slot");
+    CHECK(slab.control_host()->slab_bytes == bytes4 - kGpuDirectRingSlots * 4096u, "one rx buffer less per slot");
 
     // Capacities that round to the same pages still give different op modes and RSAG offsets.
     const auto checksum = [](size_t tx, size_t rx, size_t aux, int rank) {
@@ -546,22 +546,23 @@ void pipe_submit(Cluster3& c, int r, const PipeOp& o, uint64_t s) {
 // both halves of rx_buf. Ranks 0 and 1 consume theirs and submit three more ops. Rank 2 has not read
 // seq 1 yet, so nothing for seq 4 may land on it, also not round 1 of an RSAG.
 void test_slot_reuse_waits_for_consumer() {
+    constexpr uint64_t kS = kGpuDirectRingSlots;
     const PipeOp& full = kPipeOps[4];
     for (const PipeOp& o : kPipeOps) {
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         on_ranks([&](int r) {
-            for (uint64_t s = 1; s <= 3; ++s) pipe_submit(c, r, full, s);
-            for (uint64_t s = 1; s <= 3; ++s) CHECK(ring_host_wait_slot(c.ctrl(r), s), "%s: rank %d", o.name, r);
+            for (uint64_t s = 1; s <= kS; ++s) pipe_submit(c, r, full, s);
+            for (uint64_t s = 1; s <= kS; ++s) CHECK(ring_host_wait_slot(c.ctrl(r), s), "%s: rank %d", o.name, r);
         });
         on_ranks([&](int r) {
             if (r == 2) return;
-            for (uint64_t s = 1; s <= 3; ++s) {
+            for (uint64_t s = 1; s <= kS; ++s) {
                 CHECK(pipe_errors(full, s, r, c.ctrl(r)->slots[s - 1]) == 0, "%s: rank %d seq %d", o.name, r, int(s));
                 ring_host_release_slot(c.ctrl(r), s);
             }
-            for (uint64_t s = 4; s <= 6; ++s) pipe_submit(c, r, o, s);
+            for (uint64_t s = kS + 1; s <= 2 * kS; ++s) pipe_submit(c, r, o, s);
         });
-        // Both have local send completion for seq 1 and their proxies are working on seq 4.
+        // Both have local send completion for seq 1 and their proxies are working on seq kS + 1.
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const GpuDirectRingSlot& slot = c.ctrl(2)->slots[0];
         const auto reused = [&] {
@@ -576,16 +577,16 @@ void test_slot_reuse_waits_for_consumer() {
         CHECK(bad == 0, "%s: overwrote %zu values of an unread payload", o.name, bad);
         CHECK(!reused(), "%s: slot reused before its release", o.name);
         // Submitting ahead does not free the slot either, only the release does.
-        pipe_stage(o, 4, 2, c.ctrl(2)->slots[0].tx_buf);
+        pipe_stage(o, kS + 1, 2, c.ctrl(2)->slots[0].tx_buf);
         uint64_t seq = 0;
-        CHECK(ring_host_try_submit_slot(c.ctrl(2), o.op, o.elems, pipe_dtype(o), kRingFlagRsbalDualRail, &seq) && seq == 4, "submit");
+        CHECK(ring_host_try_submit_slot(c.ctrl(2), o.op, o.elems, pipe_dtype(o), kRingFlagRsbalDualRail, &seq) && seq == kS + 1, "submit");
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(!reused(), "%s: slot reused before its release", o.name);
-        for (uint64_t s = 1; s <= 3; ++s) ring_host_release_slot(c.ctrl(2), s);
-        for (uint64_t s = 5; s <= 6; ++s) pipe_submit(c, 2, o, s);
+        for (uint64_t s = 1; s <= kS; ++s) ring_host_release_slot(c.ctrl(2), s);
+        for (uint64_t s = kS + 2; s <= 2 * kS; ++s) pipe_submit(c, 2, o, s);
         on_ranks([&](int r) {
-            for (uint64_t s = 4; s <= 6; ++s) {
-                CHECK(ring_host_wait_slot(c.ctrl(r), s) && pipe_errors(o, s, r, c.ctrl(r)->slots[s - 4]) == 0, "%s: rank %d seq %d",
+            for (uint64_t s = kS + 1; s <= 2 * kS; ++s) {
+                CHECK(ring_host_wait_slot(c.ctrl(r), s) && pipe_errors(o, s, r, c.ctrl(r)->slots[s - (kS + 1)]) == 0, "%s: rank %d seq %d",
                       o.name, r, int(s));
             }
         });
@@ -671,7 +672,7 @@ void test_qtail_layers() {
                             {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "attention"},
                             {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "MoE"}};
     for (const bool release : {true, false}) {
-        const uint64_t ops = release ? 4 * 40 : 4;
+        const uint64_t ops = release ? 4 * 40 : (kGpuDirectRingSlots + 1u);
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::array<uint64_t, 3> done{};
         on_ranks([&](int r) {
@@ -692,8 +693,11 @@ void test_qtail_layers() {
         for (int r = 0; r < 3; ++r) {
             if (release) CHECK(done[size_t(r)] == ops && c.ctrl(r)->fault == 0u, "rank %d stopped after %d ops", r, int(done[size_t(r)]));
         }
-        // Rank 2 never frees slot 1, so nobody gets its sums of op 4.
-        if (!release) CHECK(done[0] == 3 && done[1] == 3 && done[2] == 3, "ops %d %d %d without the release", int(done[0]), int(done[1]), int(done[2]));
+        // Rank 2 never frees slot 0, so nobody gets past op kGpuDirectRingSlots.
+        if (!release) {
+            CHECK(done[0] == kGpuDirectRingSlots && done[1] == kGpuDirectRingSlots && done[2] == kGpuDirectRingSlots,
+                  "ops %d %d %d without the release", int(done[0]), int(done[1]), int(done[2]));
+        }
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
     }
     std::printf("[PASS] test_qtail_layers (40 layers of four ops on three slots)\n");
@@ -705,7 +709,7 @@ void test_qtail_layers() {
 void test_prefill_rs_in_a_row() {
     const PipeOp& o = kPipeOps[5];
     for (const bool release : {true, false}) {
-        const uint64_t ops = release ? 48 : 4;
+        const uint64_t ops = release ? 48 : (kGpuDirectRingSlots + 1u);
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::atomic<uint64_t> read{0};
         std::atomic<int> stopped{0};
@@ -731,7 +735,8 @@ void test_prefill_rs_in_a_row() {
                   static_cast<unsigned long long>(3u * ops));
             for (int r = 0; r < 3; ++r) CHECK(c.ctrl(r)->fault == 0u, "fault %u on rank %d", c.ctrl(r)->fault, r);
         } else {
-            CHECK(stopped == 3 && read == 3u * 2u, "%d of 3 ranks stopped without a release, after %llu reads", stopped.load(),
+            CHECK(stopped == 3 && read == 3u * (kGpuDirectRingSlots - 1u),
+                  "%d of 3 ranks stopped without a release, after %llu reads", stopped.load(),
                   static_cast<unsigned long long>(read.load()));
         }
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
@@ -788,12 +793,13 @@ void test_rendezvous_with_slow_rank() {
     CHECK(c.direct_fabric.early_writes == 0u && c.direct_fabric.overwrites == 0u, "%llu early writes",
           static_cast<unsigned long long>(c.direct_fabric.early_writes.load()));
 
-    // The detectors see a write that nobody granted: seq 22 into the slot of seq 19, from rank 0 to 1.
+    // The detectors see a write that nobody granted: seq > 18 + kGpuDirectRingSlots into an unreleased slot.
     const GpuDirectRingControl* d = c.ctrl(1);
     CHECK(d->gpu_seq_counter == 18u, "18 ops");
-    const GpuDirectRingSlot& slot = d->slots[ring_slot_index(22, 0)];
+    const uint64_t bogus_seq = 18u + kGpuDirectRingSlots + 1u;
+    const GpuDirectRingSlot& slot = d->slots[ring_slot_index(bogus_seq, 0)];
     const auto off = [&](const void* p) { return size_t(static_cast<const uint8_t*>(p) - reinterpret_cast<const uint8_t*>(d)); };
-    CHECK(c.direct_fabric.write(0, 1, 0, off(slot.tx_buf), off(slot.rx_buf[1]), 8, off(&slot.peer_rx_flag_r1[1][0]), 22, 0) &&
+    CHECK(c.direct_fabric.write(0, 1, 0, off(slot.tx_buf), off(slot.rx_buf[1]), 8, off(&slot.peer_rx_flag_r1[1][0]), bogus_seq, 0) &&
               c.direct_fabric.early_writes == 1u && c.direct_fabric.overwrites == 1u, "a detector is blind");
     std::printf("[PASS] test_rendezvous_with_slow_rank\n");
 }
@@ -802,10 +808,10 @@ void test_rendezvous_with_slow_rank() {
 void test_missing_release_times_out() {
     Cluster3 c(true, 1u << 16, 1u << 16, 1u << 15);
     on_ranks([&](int r) {
-        for (uint64_t s = 1; s <= 3; ++s) pipe_submit(c, r, kPipeOps[0], s);
-        for (uint64_t s = 1; s <= 3; ++s) CHECK(ring_host_wait_slot(c.ctrl(r), s), "wait");
+        for (uint64_t s = 1; s <= kGpuDirectRingSlots; ++s) pipe_submit(c, r, kPipeOps[0], s);
+        for (uint64_t s = 1; s <= kGpuDirectRingSlots; ++s) CHECK(ring_host_wait_slot(c.ctrl(r), s), "wait");
     });
-    CHECK(!ring_host_wait_send_credit(c.ctrl(0), 4, 20) &&
+    CHECK(!ring_host_wait_send_credit(c.ctrl(0), kGpuDirectRingSlots + 1u, 20) &&
               ring_host_load_acquire_u32(&c.ctrl(0)->fault) == kRingStatusTimeout, "no timeout without a release");
     CHECK(pipe_errors(kPipeOps[0], 1, 0, c.ctrl(0)->slots[0]) == 0, "unread payload lost");
     std::printf("[PASS] test_missing_release_times_out\n");

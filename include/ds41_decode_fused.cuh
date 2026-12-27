@@ -2242,7 +2242,8 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
                 const int r = tid >> 4, c8 = tid & 15;
                 v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
             } else {
-                v = __ldg(reinterpret_cast<const uint4*>(kv_cur + static_cast<size_t>(m) * kHeadDim) + tid);
+                // kv_cur is written in-place below; avoid __ldg() read-only cache UB.
+                v = reinterpret_cast<const uint4*>(kv_cur + static_cast<size_t>(m) * kHeadDim)[tid];
             }
             reinterpret_cast<uint4*>(sm_x)[tid] = v;
             const uint32_t words[4] = {v.x, v.y, v.z, v.w};
@@ -2349,7 +2350,8 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
                 const int r = tid / 40, c8 = tid - r * 40;
                 v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(m) * 320) + c8);
             } else {
-                v = __ldg(reinterpret_cast<const uint4*>(qr + static_cast<size_t>(m) * kQLoraRank) + tid);
+                // qr is written in-place below; avoid __ldg() read-only cache UB.
+                v = reinterpret_cast<const uint4*>(qr + static_cast<size_t>(m) * kQLoraRank)[tid];
             }
             if constexpr (!REG_NORM) reinterpret_cast<uint4*>(sm_x)[tid] = v;
             const uint32_t words[4] = {v.x, v.y, v.z, v.w};
@@ -2884,7 +2886,11 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                         tx_dst[off1 + 1] = d3;
                     }
                 }
-                __threadfence_system();
+                if (wh_sink.ar_fence1) {
+                    __threadfence();
+                } else {
+                    __threadfence_system();
+                }
                 __syncthreads();
                 if (tid == 0) {
                     const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;

@@ -94,8 +94,9 @@ inline bool pin_current_thread_to_cpu(int core_id, uint32_t rank) noexcept {
     CPU_ZERO(&set);
     CPU_SET(core_id, &set);
     if (::sched_setaffinity(0, sizeof(set), &set) == 0) {
-        std::fprintf(stderr, "[ds41_engine] rank=%u pinned engine step thread to CPU core %d\n",
-                     rank, core_id);
+        const int uclamp_rc = ds41::gb10::apply_thread_uclamp_min();
+        std::fprintf(stderr, "[ds41_engine] rank=%u pinned engine step thread to CPU core %d (uclamp_rc=%d)\n",
+                     rank, core_id, uclamp_rc);
         return true;
     }
     std::fprintf(stderr, "[ds41_engine] rank=%u sched_setaffinity(core=%d) failed: %s\n",

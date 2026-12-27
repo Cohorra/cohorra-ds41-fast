@@ -30,6 +30,7 @@ public:
         world_size_ = world_size;
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         poisoned_ = false;
+        ring_fault_logged_ = false;
         worker_shutdown_ = false;
         tcp_barrier_needed_ = false;
         worker_evict_vmm_tx_id_ = 0u;
@@ -232,6 +233,11 @@ public:
         std::vector<PeerEndpoint> peers;
         if (!parse_peers_csv(peers_csv, peers) || static_cast<int>(peers.size()) != world_size) {
             std::fprintf(stderr, "[ds41_engine] rank=%d invalid peers list for world_size=%d\n", rank, world_size);
+            return false;
+        }
+        if (!control_ports_fit(peers[0].port, world_size)) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d port %d of rank 0 is too high: ports up to %d above it are used\n",
+                         rank, peers[0].port, 100 + world_size - 1);
             return false;
         }
 
@@ -1014,6 +1020,44 @@ public:
     bool sp_prefill_enabled() const noexcept { return sp_prefill_enabled_; }
     void set_main_stream(cudaStream_t stream) noexcept { main_stream_ = stream; }
 
+    // All ranks take the smallest value that one of them has. For sizes that each rank derives from its own free
+    // memory: ranks that differ would not start. `smallest_rank` gets the first rank with that value.
+    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what) const {
+        struct Msg { uint32_t magic; int32_t value; int32_t rank; };
+        constexpr uint32_t kMagic = 0x4D494E31u; // "MIN1"
+        smallest_rank = rank_;
+        if (world_size_ <= 1) return true;
+        if (!connected_ || poisoned_) return false;
+        const Msg mine{kMagic, value, rank_};
+        Msg agreed = mine;
+        const auto recv = [&](int peer, Msg& m, int limit_sec) {
+            const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+            if (!recv_startup(rank_, peer, fd, &m, sizeof(m),
+                              std::chrono::steady_clock::now() + std::chrono::seconds(limit_sec), what)) {
+                return false;
+            }
+            if (m.magic == kMagic) return true;
+            std::fprintf(stderr, "[ds41_engine] rank=%d %s: rank %d runs another build\n", rank_, what, peer);
+            return false;
+        };
+        // The ranks open their Engram and expert files before this, so it may take a while.
+        if (rank_ == 0) {
+            for (int r = 1; r < world_size_; ++r) {
+                Msg m{};
+                if (!recv(r, m, kStartupAgreementSec)) return false;
+                if (m.value < agreed.value) agreed = Msg{kMagic, m.value, r};
+            }
+            for (int r = 1; r < world_size_; ++r) {
+                if (!startup_send(r, agreed, what)) return false;
+            }
+        } else if (!startup_send(0, mine, what) || !recv(0, agreed, kStartupAgreementSec + kStartupExchangeSec)) {
+            return false;
+        }
+        value = agreed.value;
+        smallest_rank = agreed.rank;
+        return true;
+    }
+
     // Fail-closed cross-rank StartupAgreement verification over TCP control channel.
     // All ranks verify identical ABI, capacity, shard/spec flags, pack/config/engram digests
     // before admitting any requests (audit Pass 7A+8B P1).
@@ -1029,41 +1073,46 @@ public:
             if (err_out) *err_out = "startup agreement failed: cluster mesh not connected";
             return false;
         }
+        constexpr const char* kWhat = "startup agreement";
+        const auto now = std::chrono::steady_clock::now();
         if (rank_ == 0) {
+            const auto deadline = now + std::chrono::seconds(kStartupAgreementSec);
             std::array<ds41::StartupAgreement, ds41::kWorldSize> all_agrees{};
             all_agrees[0] = local;
-            bool recv_ok = true;
-            for (int r = 1; r < world_size_; ++r) {
-                const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (fd < 0 || !recv_all(fd, &all_agrees[static_cast<size_t>(r)], sizeof(ds41::StartupAgreement))) {
-                    recv_ok = false;
-                    if (err_out && err_out->empty()) {
-                        *err_out = "startup agreement failed: TCP recv error from worker rank " + std::to_string(r);
-                    }
-                    break;
-                }
+            bool ok = true;
+            for (int r = 1; ok && r < world_size_; ++r) {
+                ok = recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &all_agrees[static_cast<size_t>(r)],
+                                  sizeof(ds41::StartupAgreement), deadline, kWhat);
+                if (!ok && err_out) *err_out = "startup agreement failed: no settings from rank " + std::to_string(r);
             }
-            const bool ok = recv_ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
-            const uint32_t ack = ok ? 1u : 0u;
+            ok = ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
+            for (int r = 1; ok && r < world_size_; ++r) { // before the first rank hears that all is well
+                ok = !closed_by_peer(worker_ctrl_fds_[static_cast<size_t>(r)]);
+                if (!ok && err_out) *err_out = "startup agreement failed: rank " + std::to_string(r) + " is gone";
+            }
+            uint32_t ack = ok ? 1u : 0u;
+            const auto send_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size_; ++r) {
                 const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (fd >= 0) {
-                    (void)send_all(fd, &ack, sizeof(ack));
-                }
+                if (send_all_deadline(fd, &ack, sizeof(ack), send_deadline) || ack == 0u) continue;
+                if (err_out) *err_out = "startup agreement failed: could not send the answer to rank " + std::to_string(r);
+                ok = false;
+                ack = 0u; // for the ranks after it; those before it see rank 0 close the connection
             }
             return ok;
         }
-        if (rank0_ctrl_fd_ < 0 ||
-            !send_all(rank0_ctrl_fd_, &local, sizeof(local))) {
-            if (err_out) *err_out = "startup agreement failed: TCP send error to rank 0";
+        // Rank 0 may be waiting for another rank until its own limit. It knows which one, so it gives up first.
+        const auto deadline = now + std::chrono::seconds(kStartupAgreementSec + kStartupExchangeSec);
+        if (!send_startup(rank_, 0, rank0_ctrl_fd_, &local, sizeof(local), deadline, kWhat)) {
+            if (err_out) *err_out = "startup agreement failed: could not send the settings to rank 0";
             return false;
         }
         uint32_t ack = 0u;
-        if (!recv_all(rank0_ctrl_fd_, &ack, sizeof(ack))) {
-            if (err_out) *err_out = "startup agreement failed: TCP recv ack error from rank 0";
+        if (!recv_startup(rank_, 0, rank0_ctrl_fd_, &ack, sizeof(ack), deadline, kWhat)) {
+            if (err_out) *err_out = "startup agreement failed: no answer from rank 0 (see its log)";
             return false;
         }
-        if (ack == 0u) {
+        if (ack != 1u) {
             if (err_out) *err_out = "startup agreement failed: rank 0 detected cross-rank config mismatch (see rank 0 log)";
             return false;
         }
@@ -1131,8 +1180,8 @@ public:
             hooks.allgather_host_small = [this](const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq) -> bool {
                 return this->hypercube_allgather_host_small(local_in, out_all, bytes_per_rank, seq, false, false);
             };
-            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq) -> bool {
-                return this->vote_bool_all_ranks(local_ok, all_ok, seq);
+            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq, bool work_queued) -> bool {
+                return this->vote_bool_all_ranks(local_ok, all_ok, seq, work_queued);
             };
             if (ring_direct_active()) {
                 hooks.is_graph_capturable = true;
@@ -2896,7 +2945,9 @@ public:
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
         if (extra > 0u) std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + sizeof(cmd), slabs.data(), extra);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &deadline);
+        // Every op but the ring probe is answered over TCP.
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/cmd.op != kKvVmmOpProbeRing, &deadline);
     }
     const WireKvVmmCmd& last_worker_kv_vmm() const noexcept { return worker_kv_vmm_cmd_; }
     const std::vector<int32_t>& last_worker_kv_vmm_slabs() const noexcept { return worker_kv_vmm_slabs_; }
@@ -3099,13 +3150,16 @@ public:
         const int32_t* target_ids,
         int M,
         bool sample_last,
-        bool score_last_row
+        bool score_last_row,
+        int32_t top_k = 0
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
         if (slot_id < 0 || slot_id >= ds41::kMaxSlots) return false;
         if (M <= 0 || M > ds41::runtime::kMaxPrefillBatch || !target_ids) return false;
-        const uint32_t flags = (sample_last ? 1u : 0u) | (score_last_row ? 2u : 0u);
+        if (top_k < 0 || top_k > 20) return false;
+        const uint32_t flags = (sample_last ? 1u : 0u) | (score_last_row ? 2u : 0u) |
+                               ((static_cast<uint32_t>(top_k) & 0xFFu) << 8);
         StepCmdHeader hdr{
             kCtrlMagic,
             CMD_PROMPT_LOGPROBS,
@@ -3387,11 +3441,7 @@ public:
     // so peers observe immediate EOF/reset instead of stalling in poll()/recv_all().
     // Registered ring memory stays mapped until shutdown_and_close() quiesces GPU & NIC users.
     void abort_after_vision_fault() noexcept {
-        poisoned_.store(true, std::memory_order_release);
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         for (int r = 0; r < ds41::kWorldSize; ++r) {
             if (worker_ctrl_fds_[static_cast<size_t>(r)] >= 0) {
                 (void)::shutdown(worker_ctrl_fds_[static_cast<size_t>(r)], SHUT_RDWR);
@@ -3535,7 +3585,11 @@ public:
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 #endif
 
@@ -4228,8 +4282,9 @@ public:
         }
         if (hdr.op == CMD_PROMPT_LOGPROBS) {
             const uint32_t M = hdr.count;
+            const uint32_t top_k_u = (hdr.flags >> 8) & 0xFFu;
             if (M == 0u || M > static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch) ||
-                (hdr.flags & ~3u) != 0u ||
+                (hdr.flags & ~0xFF03u) != 0u || top_k_u > 20u ||
                 hdr.prompt_total_len >= static_cast<uint32_t>(ds41::kMaxSlots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
@@ -5024,8 +5079,7 @@ public:
         }
         ring_proxy_.stop();
         main_stream_ = nullptr; // Borrowed runtime stream: clear so repeated shutdown/~ClusterMesh() is idempotent.
-        ring_pending_streams_[0] = nullptr;
-        ring_pending_streams_[1] = nullptr;
+        for (auto& st : ring_pending_streams_) st = nullptr;
         ring_pending_stream_count_ = 0u;
         ring_ops_pending_ = false;
         ar_pool_.stop();
@@ -5150,8 +5204,28 @@ private:
         int num_bound_layers,
         CtrlTransport transport
     ) {
-        constexpr int kCtrlTimeoutSec = 180;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kCtrlTimeoutSec);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupConnectSec);
+        const uint32_t expected_magic = ctrl_handshake_magic(transport);
+        const HandshakePacket local_hs{
+            expected_magic,
+            static_cast<uint32_t>(rank),
+            static_cast<uint32_t>(world_size),
+            static_cast<uint32_t>(num_bound_layers),
+        };
+        const auto same_settings = [&](const HandshakePacket& hs) {
+            return hs.magic == local_hs.magic && hs.world_size == local_hs.world_size &&
+                   hs.num_bound_layers == local_hs.num_bound_layers;
+        };
+        const auto log_mismatch = [&](int peer, const HandshakePacket& hs) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d handshake mismatch with rank %d (got magic=0x%08x rank=%u world=%u layers=%u, want magic=0x%08x rank=%d world=%d layers=%d)\n",
+                rank, peer, hs.magic, hs.rank, hs.world_size, hs.num_bound_layers,
+                expected_magic, peer, world_size, num_bound_layers);
+            if (world_size == 3 && hs.magic != expected_magic) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d %s must be the same on every rank\n",
+                             rank, ds41::comm::kTp3SwitchedEnv);
+            }
+        };
 
         if (rank == 0) {
             // Bind one listening socket per worker (base_port + 100 + peer_rank) BEFORE accepting
@@ -5188,77 +5262,25 @@ private:
                 listen_fds[static_cast<size_t>(r)] = s;
             }
 
-            int accepted = 0;
-            while (accepted < world_size - 1) {
-                auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    std::fprintf(stderr, "[ds41_engine] rank=0 timed out waiting for workers (%d/%d connected)\n",
-                                 accepted, world_size - 1);
-                    close_listeners();
-                    return false;
+            const auto judge = [&](int r, const HandshakePacket& hs) {
+                if (hs.rank != static_cast<uint32_t>(r) || hs.world_size == 0u || hs.world_size > 64u) {
+                    return Greeting::kStranger;
                 }
-                std::vector<struct pollfd> pfds;
-                std::vector<int> ranks_map;
-                for (int r = 1; r < world_size; ++r) {
-                    if (worker_ctrl_fds_[static_cast<size_t>(r)] < 0 && listen_fds[static_cast<size_t>(r)] >= 0) {
-                        struct pollfd p{};
-                        p.fd = listen_fds[static_cast<size_t>(r)];
-                        p.events = POLLIN;
-                        pfds.push_back(p);
-                        ranks_map.push_back(r);
-                    }
-                }
-                int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    close_listeners();
-                    return false;
-                }
-                if (pr == 0) continue;
-                for (size_t i = 0; i < pfds.size(); ++i) {
-                    if ((pfds[i].revents & POLLIN) == 0) continue;
-                    int r = ranks_map[i];
-                    int cfd = ::accept(pfds[i].fd, nullptr, nullptr);
-                    if (cfd < 0) continue;
-                    (void)set_tcp_nodelay(cfd);
-                    worker_ctrl_fds_[static_cast<size_t>(r)] = cfd;
-                    ::close(listen_fds[static_cast<size_t>(r)]);
-                    listen_fds[static_cast<size_t>(r)] = -1;
-                    ++accepted;
-                }
-            }
-            close_listeners();
-
-            // Handshake + pre-RoCE barrier across all workers (transport-specific 16B magic avoids mixed-version deadlocks)
-            const uint32_t expected_magic = ctrl_handshake_magic(transport);
-            HandshakePacket local_hs{
-                expected_magic,
-                static_cast<uint32_t>(rank),
-                static_cast<uint32_t>(world_size),
-                static_cast<uint32_t>(num_bound_layers),
+                if (same_settings(hs)) return Greeting::kRank;
+                log_mismatch(r, hs);
+                return Greeting::kOtherSettings;
             };
+            if (!accept_greetings<HandshakePacket>(world_size, listen_fds.data(), worker_ctrl_fds_.data(), deadline,
+                                                   std::chrono::seconds(kStartupGreetingSec), judge)) {
+                return false;
+            }
+            // Rank 0 answers once all have greeted.
+            const auto reply_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size; ++r) {
-                int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                HandshakePacket rem{};
-                if (!recv_all(fd, &rem, sizeof(rem))) return false;
-                if (rem.magic != expected_magic ||
-                    rem.rank != static_cast<uint32_t>(r) ||
-                    rem.world_size != static_cast<uint32_t>(world_size) ||
-                    rem.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=0 handshake mismatch from worker %d (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
-                        r, rem.magic, rem.world_size, rem.num_bound_layers,
-                        expected_magic, world_size, num_bound_layers);
-                    if (world_size == 3 && rem.magic != expected_magic) {
-                        std::fprintf(stderr, "[ds41_engine] rank=0 %s must be the same on every rank\n",
-                                     ds41::comm::kTp3SwitchedEnv);
-                    }
+                if (!send_startup(rank, r, worker_ctrl_fds_[static_cast<size_t>(r)], &local_hs, sizeof(local_hs),
+                                  reply_deadline, "greeting")) {
                     return false;
                 }
-            }
-            for (int r = 1; r < world_size; ++r) {
-                int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (!send_all(fd, &local_hs, sizeof(local_hs))) return false;
             }
             return true;
         }
@@ -5266,13 +5288,12 @@ private:
         // Worker rank > 0: connect to peers[0].ip : base_port + 100 + rank
         const int ctrl_port = base_port + 100 + rank;
         while (std::chrono::steady_clock::now() < deadline) {
-            int s = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (s < 0) { usleep(100000); continue; }
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(static_cast<uint16_t>(ctrl_port));
             inet_pton(AF_INET, peers[0].ip.c_str(), &addr.sin_addr);
-            if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            const int s = connect_until(addr, deadline);
+            if (s >= 0) {
                 (void)set_tcp_nodelay(s);
 #if defined(__linux__) && defined(SO_BUSY_POLL)
                 if (ctrl_spin_enabled_ && ctrl_spin_us_ > 0) {
@@ -5283,7 +5304,6 @@ private:
                 rank0_ctrl_fd_ = s;
                 break;
             }
-            ::close(s);
             usleep(100000);
         }
         if (rank0_ctrl_fd_ < 0) {
@@ -5292,50 +5312,69 @@ private:
             return false;
         }
 
-        const uint32_t expected_magic = ctrl_handshake_magic(transport);
-        HandshakePacket local_hs{
-            expected_magic,
-            static_cast<uint32_t>(rank),
-            static_cast<uint32_t>(world_size),
-            static_cast<uint32_t>(num_bound_layers),
-        };
+        // The answer comes when the last rank has greeted. Rank 0 may have started later than this one.
+        const auto reply_deadline = std::chrono::steady_clock::now() +
+                                    std::chrono::seconds(kStartupConnectSec + kStartupGreetingSec);
         HandshakePacket r0_hs{};
-        if (!send_all(rank0_ctrl_fd_, &local_hs, sizeof(local_hs)) ||
-            !recv_all(rank0_ctrl_fd_, &r0_hs, sizeof(r0_hs))) {
+        if (!send_startup(rank, 0, rank0_ctrl_fd_, &local_hs, sizeof(local_hs), reply_deadline, "greeting") ||
+            !recv_startup(rank, 0, rank0_ctrl_fd_, &r0_hs, sizeof(r0_hs), reply_deadline, "greeting")) {
             return false;
         }
-        if (r0_hs.magic != expected_magic ||
-            r0_hs.world_size != static_cast<uint32_t>(world_size) ||
-            r0_hs.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
-            std::fprintf(stderr,
-                "[ds41_engine] rank=%d handshake mismatch from rank 0 (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
-                rank, r0_hs.magic, r0_hs.world_size, r0_hs.num_bound_layers,
-                expected_magic, world_size, num_bound_layers);
+        if (r0_hs.rank != 0u || !same_settings(r0_hs)) {
+            log_mismatch(0, r0_hs);
             return false;
         }
         return true;
     }
 
     bool control_ready_barrier() {
-        uint32_t token = kCtrlMeshReadyMagic;
+        constexpr const char* kWhat = "ready barrier";
+        const uint32_t token = kCtrlMeshReadyMagic;
+        const auto now = std::chrono::steady_clock::now();
+        // Rank 0 has its own links by now, and the others may set up theirs one after another. A worker also has
+        // to wait for those of rank 0.
+        const auto limit = [](int links) {
+            return std::chrono::seconds(kStartupLinksSec) +
+                   std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms()) * links;
+        };
         if (rank_ == 0) {
+            const auto deadline = now + limit(std::max(1, (world_size_ - 1) * (world_size_ - 2) / 2));
             for (int r = 1; r < world_size_; ++r) {
                 uint32_t ack = 0;
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack)) || ack != kCtrlMeshReadyMagic) {
+                if (!recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack), deadline, kWhat) ||
+                    ack != kCtrlMeshReadyMagic) {
                     return false;
                 }
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &token, sizeof(token))) {
+                if (!send_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &token, sizeof(token), deadline, kWhat)) {
                     return false;
                 }
             }
             return true;
         }
+        // Rank 0 waits for all ranks and knows which one is missing, so it gives up first.
+        const auto deadline = now + limit(world_size_ * (world_size_ - 1) / 2) + std::chrono::seconds(kStartupExchangeSec);
         uint32_t go = 0;
-        return send_all(rank0_ctrl_fd_, &token, sizeof(token)) &&
-               recv_all(rank0_ctrl_fd_, &go, sizeof(go)) &&
+        return send_startup(rank_, 0, rank0_ctrl_fd_, &token, sizeof(token), deadline, kWhat) &&
+               recv_startup(rank_, 0, rank0_ctrl_fd_, &go, sizeof(go), deadline, kWhat) &&
                go == kCtrlMeshReadyMagic;
+    }
+
+    // One step of a startup exchange with `peer`, with a time limit of its own.
+    template <class T>
+    bool startup_recv(int peer, T& msg, const char* what) const {
+        const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+        // As in the barrier: rank 0 gives up first.
+        const int limit = rank_ == 0 ? kStartupExchangeSec : kStartupExchangeSec * 2;
+        return recv_startup(rank_, peer, fd, &msg, sizeof(T),
+                            std::chrono::steady_clock::now() + std::chrono::seconds(limit), what);
+    }
+    template <class T>
+    bool startup_send(int peer, const T& msg, const char* what) const {
+        const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+        return send_startup(rank_, peer, fd, &msg, sizeof(T),
+                            std::chrono::steady_clock::now() + std::chrono::seconds(kStartupExchangeSec), what);
     }
 
     void deregister_all_direct_slabs() noexcept {
@@ -5386,7 +5425,7 @@ private:
             SlabExchangeMsg all_msgs[4]{};
             all_msgs[0] = local_msg;
             for (int r = 1; r < world_size_; ++r) {
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &all_msgs[r], sizeof(SlabExchangeMsg))) {
+                if (!startup_recv(r, all_msgs[r], "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
@@ -5424,14 +5463,14 @@ private:
             }
             reply_msg = per_rank_reply[0];
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &per_rank_reply[r], sizeof(SlabExchangeMsg))) {
+                if (!startup_send(r, per_rank_reply[r], "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_msg, sizeof(SlabExchangeMsg)) ||
-                !recv_all(rank0_ctrl_fd_, &reply_msg, sizeof(SlabExchangeMsg))) {
+            if (!startup_send(0, local_msg, "direct slab exchange") ||
+                !startup_recv(0, reply_msg, "direct slab exchange")) {
                 deregister_all_direct_slabs();
                 return false;
             }
@@ -5460,21 +5499,21 @@ private:
         if (rank_ == 0) {
             for (int r = 1; r < world_size_; ++r) {
                 uint32_t w_ok = 0u;
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &w_ok, sizeof(w_ok))) {
+                if (!startup_recv(r, w_ok, "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
                 cluster_bind_ok &= (w_ok != 0u) ? 1u : 0u;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &cluster_bind_ok, sizeof(cluster_bind_ok))) {
+                if (!startup_send(r, cluster_bind_ok, "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_bind_ok, sizeof(local_bind_ok)) ||
-                !recv_all(rank0_ctrl_fd_, &cluster_bind_ok, sizeof(cluster_bind_ok))) {
+            if (!startup_send(0, local_bind_ok, "direct slab exchange") ||
+                !startup_recv(0, cluster_bind_ok, "direct slab exchange")) {
                 deregister_all_direct_slabs();
                 return false;
             }
@@ -5510,7 +5549,7 @@ private:
         if (rank_ == 0) {
             for (int r = 1; r < world_size_; ++r) {
                 WireThresholds wt{};
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &wt, sizeof(wt))) {
+                if (!startup_recv(r, wt, "wire threshold agreement")) {
                     return false;
                 }
                 if (wt.rsbal_min_bytes != local_t.rsbal_min_bytes ||
@@ -5527,13 +5566,13 @@ private:
                 if (wt.cdfp16_rs_min_elems > agreed.cdfp16_rs_min_elems) agreed.cdfp16_rs_min_elems = wt.cdfp16_rs_min_elems;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &agreed, sizeof(agreed))) {
+                if (!startup_send(r, agreed, "wire threshold agreement")) {
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_t, sizeof(local_t)) ||
-                !recv_all(rank0_ctrl_fd_, &agreed, sizeof(agreed))) {
+            if (!startup_send(0, local_t, "wire threshold agreement") ||
+                !startup_recv(0, agreed, "wire threshold agreement")) {
                 return false;
             }
             mismatch = (agreed.rsbal_min_bytes != local_t.rsbal_min_bytes ||
@@ -5625,9 +5664,7 @@ private:
             std::array<ds41::comm::ClusterCollectiveCaps, ds41::kWorldSize> all_caps{};
             all_caps[0] = local_caps;
             for (int r = 1; r < world_size_; ++r) {
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)],
-                              &all_caps[static_cast<size_t>(r)],
-                              sizeof(ds41::comm::ClusterCollectiveCaps))) {
+                if (!startup_recv(r, all_caps[static_cast<size_t>(r)], "capability agreement")) {
                     return false;
                 }
             }
@@ -5635,13 +5672,13 @@ private:
                 return false;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &agreed, sizeof(agreed))) {
+                if (!startup_send(r, agreed, "capability agreement")) {
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_caps, sizeof(local_caps)) ||
-                !recv_all(rank0_ctrl_fd_, &agreed, sizeof(agreed))) {
+            if (!startup_send(0, local_caps, "capability agreement") ||
+                !startup_recv(0, agreed, "capability agreement")) {
                 return false;
             }
             if (agreed.magic != ds41::comm::kClusterCapsMagic ||
@@ -5798,17 +5835,38 @@ private:
     }
 
     void quiesce_and_poison_ring() noexcept {
-        poisoned_ = true;
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         ring_proxy_.stop();
         // Do NOT destroy sparknet_ here: background Engram prefetch threads may still be
         // finishing a host collective. Destroy sparknet_ only in shutdown_and_close()
         // after Engram threads are joined (matching legacy peer_links_ teardown).
         ring_direct_enabled_ = false;
         ring_ops_pending_ = false;
+    }
+
+    // Poisons the mesh and stops the waits of the GPU kernels. The first fault code stays, so that a timeout on this
+    // rank does not look like a transport failure. Logged once: "none" means that no ring wait failed before this
+    // call, and the rank with the lowest op stopped first.
+    void latch_ring_fault() noexcept {
+        poisoned_.store(true, std::memory_order_release);
+        if (!ring_alloc_.is_allocated() || ring_alloc_.control_host() == nullptr) return;
+        ds41::comm::GpuDirectRingControl* ctrl = ring_alloc_.control_host();
+        uint32_t first = 0u;
+        {
+            // One step: between the two, another caller would report the code that this one has just written.
+            std::lock_guard<std::mutex> lk(ring_fault_mu_);
+            first = ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusTransportFailed);
+            if (ring_fault_logged_) return;
+            ring_fault_logged_ = true;
+        }
+        // Kernels may still run, so only the published doorbells count, not gpu_seq_counter.
+        uint64_t op = ctrl->initial_seq;
+        for (const ds41::comm::GpuDirectRingSlot& slot : ctrl->slots) {
+            const uint64_t ready = ds41::comm::ring_host_load_acquire(&slot.gpu_ready_seq);
+            if (ds41::comm::ring_seq_gt(ready, op)) op = ready;
+        }
+        std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: ring poisoned, first fault: %s (%u), last op signalled: %llu\n",
+                     rank_, ds41::comm::ring_status_name(first), first, static_cast<unsigned long long>(op));
     }
 
     bool check_ring_fault(bool from_bg_thread = false) noexcept {
@@ -5822,11 +5880,7 @@ private:
                 if (!from_bg_thread) {
                     quiesce_and_poison_ring();
                 } else {
-                    poisoned_.store(true, std::memory_order_release);
-                    if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-                        ds41::comm::ring_host_or_release_u32(
-                            &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-                    }
+                    latch_ring_fault();
                 }
                 return false;
             }
@@ -5869,10 +5923,10 @@ private:
         for (uint32_t i = 0u; i < ring_pending_stream_count_; ++i) {
             if (ring_pending_streams_[i] == stream) return;
         }
-        if (ring_pending_stream_count_ < 2u) {
+        if (ring_pending_stream_count_ < 4u) {
             ring_pending_streams_[ring_pending_stream_count_++] = stream;
         } else {
-            ring_pending_streams_[1] = stream;
+            ring_pending_streams_[3] = stream;
         }
     }
 
@@ -5951,8 +6005,7 @@ private:
             if (force_sync_main_stream && main_stream_ != nullptr && !main_synced) {
                 if (!sync_one_stream(main_stream_)) return false;
             }
-            ring_pending_streams_[0] = nullptr;
-            ring_pending_streams_[1] = nullptr;
+            for (auto& st : ring_pending_streams_) st = nullptr;
             ring_pending_stream_count_ = 0u;
             ring_ops_pending_ = false;
         }
@@ -5960,7 +6013,12 @@ private:
             if (!ring_proxy_.wait_direct_sends_drained(5000u)) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d FATAL: timed out draining direct ring send CQEs\n", rank_);
-                if (poison_on_fault) quiesce_and_poison_ring();
+                if (poison_on_fault) {
+                    if (ring_proxy_.is_running() && ring_alloc_.control_host()) { // an earlier fault keeps its code
+                        (void)ds41::comm::ring_host_latch_fault_release_u32(&ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTimeout);
+                    }
+                    quiesce_and_poison_ring();
+                }
                 return false;
             }
         }
@@ -6434,10 +6492,20 @@ private:
                 d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_);
         } else if (M == 1 && !attach_pf) {
             // Single-CTA fused wait + prefetch(h4_in, next_norm_w) + reduce4 + mHC + RMSNorm + MXFP8 Quant!
+            const bool use_int_fp64 = ds41::pdl_epilogue::env_a3_int_fp64();
             ep_err = ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                if (use_int_fp64) {
+                    return ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                        dim3(1u), dim3(256u), 0u, stream,
+                        ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value, true>,
+                        d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
+                        d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                        d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                        H, eps, 40000000u);
+                }
                 return ds41::pdl_epilogue::launch_pdl_kernel<true>(
                     dim3(1u), dim3(256u), 0u, stream,
-                    ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value>,
+                    ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value, false>,
                     d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                     d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                     d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
@@ -6778,17 +6846,23 @@ private:
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
+        const bool launch_before_wait = use_pdl && ds41::wormhole::env_a3_pdl_side_wormhole();
         cudaError_t ep_err = cudaSuccess;
         if (high_m_rsag) {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             cudaError_t werr = cudaSuccess;
             if (use_pdl) {
-                werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
-                    dim3(1u), dim3(wait_thr), 0u, stream,
-                    ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true>,
-                    d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+                werr = launch_before_wait
+                    ? ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                          dim3(1u), dim3(wait_thr), 0u, stream,
+                          ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true, true>,
+                          d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1)
+                    : ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                          dim3(1u), dim3(wait_thr), 0u, stream,
+                          ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true, false>,
+                          d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             } else {
-                ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
+                ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false, false><<<1u, wait_thr, 0u, stream>>>(
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             }
             if (werr != cudaSuccess || cudaGetLastError() != cudaSuccess) {
@@ -6804,23 +6878,37 @@ private:
                 /*stripe_tail=*/false, /*world=*/4, /*pre_start=*/ds41::decode_fused::router_pre_start(M));
         } else if (M == 1 && !attach_pf) {
             // Single-CTA fused 4-wave wait + prefetch(h4_in, next_norm_w) + reduce4 + mHC + RMSNorm + MXFP8!
-            ep_err = ds41::pdl_epilogue::launch_pdl_kernel<true>(
-                dim3(1u), dim3(256u), 0u, stream,
-                ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, true>,
-                d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
-                d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
-                d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                H, eps, 40000000u);
+            const bool use_int_fp64 = ds41::pdl_epilogue::env_a3_int_fp64();
+            ep_err = use_int_fp64
+                ? ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                      dim3(1u), dim3(256u), 0u, stream,
+                      ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, true, 4, true>,
+                      d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
+                      d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                      d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                      H, eps, 40000000u)
+                : ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                      dim3(1u), dim3(256u), 0u, stream,
+                      ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, true, 4, false>,
+                      d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
+                      d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                      d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                      H, eps, 40000000u);
         } else {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             cudaError_t werr = cudaSuccess;
             if (use_pdl) {
-                werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
-                    dim3(1u), dim3(wait_thr), 0u, stream,
-                    ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true>,
-                    d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+                werr = launch_before_wait
+                    ? ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                          dim3(1u), dim3(wait_thr), 0u, stream,
+                          ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true, true>,
+                          d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1)
+                    : ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                          dim3(1u), dim3(wait_thr), 0u, stream,
+                          ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true, false>,
+                          d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             } else {
-                ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
+                ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false, false><<<1u, wait_thr, 0u, stream>>>(
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             }
             if (werr != cudaSuccess || cudaGetLastError() != cudaSuccess) {
@@ -7060,10 +7148,20 @@ private:
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                 d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_);
         } else if (M == 1 && !attach_pf) {
+            const bool use_int_fp64 = ds41::pdl_epilogue::env_a3_int_fp64();
             ep_err = ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                if (use_int_fp64) {
+                    return ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                        dim3(1u), dim3(256u), 0u, stream,
+                        ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value, true>,
+                        d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
+                        d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                        d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                        H, eps, 40000000u);
+                }
                 return ds41::pdl_epilogue::launch_pdl_kernel<true>(
                     dim3(1u), dim3(256u), 0u, stream,
-                    ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value>,
+                    ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, decltype(w)::value, false>,
                     d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                     d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                     d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
@@ -7235,16 +7333,28 @@ private:
         // After RedAsync at 9..32 rows (DS41_DECODE_M32_FAST bit 8) as well. The epilogue still
         // overlaps the wait, so that wait keeps its launch_dependents.
         const bool after_join = ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
+        const bool launch_before_wait = use_pdl && !stripe && ds41::wormhole::env_a3_pdl_side_wormhole();
         cudaError_t werr = cudaSuccess;
         if (use_pdl && !stripe && after_join) {
-            ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true><<<1u, wait_thr, 0u, stream>>>(
-                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+            if (launch_before_wait) {
+                ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true, true><<<1u, wait_thr, 0u, stream>>>(
+                    d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+            } else {
+                ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true, false><<<1u, wait_thr, 0u, stream>>>(
+                    d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+            }
         } else if (use_pdl && !stripe) { // the stripe's wait follows RedAsync's join event: full dependency
-            werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
-                dim3(1u), dim3(wait_thr), 0u, stream,
-                ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
-                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1,
-                static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
+            werr = launch_before_wait
+                ? ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                      dim3(1u), dim3(wait_thr), 0u, stream,
+                      ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true, true>,
+                      d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1,
+                      static_cast<ds41::l2pf_windows::PostCursor*>(nullptr))
+                : ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                      dim3(1u), dim3(wait_thr), 0u, stream,
+                      ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true, false>,
+                      d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1,
+                      static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
         } else if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
             ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1u, 256u, 0u, stream>>>(
                 d_ctrl, d_ds, 0ull, 40000000u, post.ptr[0], post.bytes[0], post.ptr[1], post.bytes[1],
@@ -7498,7 +7608,11 @@ private:
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
@@ -8012,7 +8126,11 @@ private:
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
@@ -8227,7 +8345,11 @@ private:
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 #endif
 
@@ -10108,7 +10230,7 @@ private:
     // re-probes ring health immediately before transmission so a late GPU fault downgrades
     // local_ok to false and still transmits the failure vote over SparkNet's isolated host_ctx_
     // or live peer_links_ instead of letting healthy peers wait until timeout.
-    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq) {
+    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq, bool work_queued = false) {
         if (all_ok) *all_ok = false;
         if (world_size_ <= 1) {
             if (all_ok) *all_ok = local_ok;
@@ -10122,7 +10244,9 @@ private:
             using_sparknet = true;
         }
 #endif
-        const bool ring_faulted = !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false);
+        const bool drain = ds41::sync_opt::vote_drains_ring(work_queued, using_sparknet, ring_proxy_.direct_mr_active());
+        const bool ring_faulted = drain ? !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false)
+                                        : !ring_healthy_probe();
         bool transport_faulted = ring_faulted;
         if (ar_gpu_read_pending_ || ar_gpu_read_unproven_) {
             if (!retire_ar_gpu_read()) {
@@ -10338,6 +10462,8 @@ private:
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
+    std::mutex ring_fault_mu_;
+    bool ring_fault_logged_ = false; // latch_ring_fault() has reported the first fault of this session
     bool worker_shutdown_ = false;
     bool worker_clean_shutdown_ = false;
     uint32_t engram_seq_ = 0x70000000u;
@@ -10472,7 +10598,7 @@ private:
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
     bool                               sp_w2_overlap_enabled_   = true;
-    cudaStream_t                       ring_pending_streams_[2]{nullptr, nullptr};
+    cudaStream_t                       ring_pending_streams_[4]{nullptr, nullptr, nullptr, nullptr};
     uint32_t                           ring_pending_stream_count_ = 0u;
     bool                               ring_ops_pending_        = false;
     ds41::comm::GpuDirectRingAllocator ring_alloc_{};

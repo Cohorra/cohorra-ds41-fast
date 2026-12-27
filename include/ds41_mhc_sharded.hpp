@@ -58,6 +58,8 @@ inline constexpr int    kShardGridZ          = kSplitsPerRank; // 10
 inline constexpr int    kShardCtas           = kShardGridX * kShardGridZ; // 30
 inline constexpr int    kGroupCtrs           = kOutBlocks * kGroupsPerRank; // 9
 inline constexpr size_t kGroupCtrAllocBytes  = 128u; // cache-line aligned
+inline constexpr size_t kFfnRxAllocBytes     =
+    static_cast<size_t>(ds41::kWorldSize) * static_cast<size_t>(kMaxRows) * kPayloadBytesPerRow;
 
 static_assert(kSplits == ds41::kWorldSize * kSplitsPerRank, "40 splits divide evenly across 4 ranks");
 static_assert(kSplits * kSplitCols == ds41::kHiddenSize, "40 x 128 columns cover H per stream");
@@ -198,27 +200,59 @@ DS41_MHC_SHARD_HD inline float reduce_three_ranks_to_f32(
     return acc;
 }
 
-// DS41_MHC_SHARDED (default 1, attention-only):
-//   unset / "" / "1"  attention mHC sharded on the Direct-MR q AllGather (288 B/row/rank)
-//   "0"               off (rollback to unsharded 120-CTA attention mHC)
+// DS41_MHC_SHARDED (default 2, attention-only; A/B testable with 1 = attn+FFN):
+//   "0"               off (rollback to unsharded 120-CTA mHC)
+//   "1"               attention + FFN mHC sharded (288 B/row/rank each; FFN requires 4 ranks)
+//   unset / "" / "2"  attention-only mHC sharded on Direct-MR q AllGather (default)
+//   "3"               FFN-only mHC sharded (4 ranks only)
 //   anything else     off, with a warning in the init log
+enum class MhcShardMode : int {
+    kOff      = 0,
+    kBoth     = 1,
+    kAttnOnly = 2,
+    kFfnOnly  = 3,
+};
+
+inline constexpr bool shard_attn_enabled(MhcShardMode m) noexcept {
+    return m == MhcShardMode::kBoth || m == MhcShardMode::kAttnOnly;
+}
+
+inline constexpr bool shard_ffn_enabled(MhcShardMode m) noexcept {
+    return m == MhcShardMode::kBoth || m == MhcShardMode::kFfnOnly;
+}
+
+inline MhcShardMode parse_mhc_sharded_mode(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return MhcShardMode::kAttnOnly;
+    if (v[1] != '\0') return MhcShardMode::kOff;
+    switch (v[0]) {
+        case '0': return MhcShardMode::kOff;
+        case '1': return MhcShardMode::kBoth;
+        case '2': return MhcShardMode::kAttnOnly;
+        case '3': return MhcShardMode::kFfnOnly;
+        default:  return MhcShardMode::kOff;
+    }
+}
+
+inline MhcShardMode env_mhc_sharded_mode() noexcept {
+    return parse_mhc_sharded_mode(std::getenv("DS41_MHC_SHARDED"));
+}
+
 inline bool parse_mhc_sharded(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return true;
-    return v[0] == '1' && v[1] == '\0';
+    return shard_attn_enabled(parse_mhc_sharded_mode(v));
 }
 
 inline bool env_mhc_sharded() noexcept {
-    return parse_mhc_sharded(std::getenv("DS41_MHC_SHARDED"));
+    return shard_attn_enabled(env_mhc_sharded_mode());
 }
 
 inline bool mhc_sharded_value_recognised(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || ((v[0] == '0' || v[0] == '1') && v[1] == '\0');
+    return v == nullptr || v[0] == '\0' || ((v[0] >= '0' && v[0] <= '3') && v[1] == '\0');
 }
 
-// Eligibility for sharding attention mHC: BINV=1 paired split40 path (M=1..8,
-// H=5120, four ranks or three with DS41_TP3_RANK2_BALANCE=1, raw FP32 hc_attn_fn, fused Sinkhorn, Direct-MR transport ready).
+// Eligibility for sharding mHC: BINV=1 paired split40 path (M=1..8,
+// H=5120, raw FP32 hc_fn, fused Sinkhorn, Direct-MR transport ready).
 struct ShardPolicyInput {
-    bool enabled      = false; // DS41_MHC_SHARDED=1 active
+    bool enabled      = false; // DS41_MHC_SHARDED active for this sublayer
     bool binv         = false;
     bool deferred     = false; // Pass 17B deferral would apply
     bool onthefly_f32 = false;
@@ -227,8 +261,8 @@ struct ShardPolicyInput {
     int  rows         = 0;
     int  hidden       = 0;
     int  world        = 0;
-    bool transport_ok = false; // Direct-MR QKV carrying collective & side stream ready
-    bool rank2_balance = false; // DS41_TP3_RANK2_BALANCE=1, three ranks only
+    bool transport_ok = false; // Direct-MR QKV / byte-AG carrying collective & side stream ready
+    bool rank2_balance = false; // DS41_TP3_RANK2_BALANCE=1, three ranks only (attention)
 };
 
 inline constexpr bool can_shard(const ShardPolicyInput& in) noexcept {
@@ -237,22 +271,36 @@ inline constexpr bool can_shard(const ShardPolicyInput& in) noexcept {
            ds41::tp::tp_feature_policy(in.world).sharded_mhc && (in.world != 3 || in.rank2_balance) && in.transport_ok;
 }
 
-// Effective switches that change the Direct-MR QKV AllGather wire payload;
-// folded into the startup agreement digest so all 4 ranks must agree.
+// FFN sharded mHC exchanges 288*M B/rank via 4-rank ring allgather_decode_bytes.
+inline constexpr bool can_shard_ffn(const ShardPolicyInput& in) noexcept {
+    return in.enabled && in.binv && in.deferred && in.onthefly_f32 && !in.p41a_terms && in.paired &&
+           in.rows >= 1 && in.rows <= kMaxRows && in.hidden == ds41::kHiddenSize &&
+           in.world == ds41::kWorldSize && in.transport_ok;
+}
+
+// Effective switches that change the Direct-MR QKV AllGather / FFN byte-AG wire
+// payloads; folded into the startup agreement digest so all ranks must agree.
 struct ShardAgreement {
-    bool enabled        = false;
-    bool onthefly_f32   = true;
-    bool paired         = true;
-    bool p41a_terms     = false;
-    bool decode_fused   = true;
-    bool tc_decode_gemv = true;
+    MhcShardMode mode       = MhcShardMode::kOff;
+    bool onthefly_f32       = true;
+    bool paired             = true;
+    bool p41a_terms         = false;
+    bool decode_fused       = true;
+    bool tc_decode_gemv     = true;
+    bool enabled() const noexcept { return mode != MhcShardMode::kOff; }
 };
 
 inline uint64_t fold_startup_agreement(uint64_t digest, const ShardAgreement& a) noexcept {
-    if (!a.enabled) return digest; // off: digest unchanged
+    if (a.mode == MhcShardMode::kOff) return digest; // off: digest unchanged
+    // Preserve exact byte-for-byte startup digest parity with v0.18.0 for default
+    // attention-only mode (tag[4]=1u), while assigning distinct tags to Both (2u)
+    // and FfnOnly (3u) so mixed rank configs always fail closed.
+    uint8_t mode_wire = 1u;
+    if (a.mode == MhcShardMode::kBoth)    mode_wire = 2u;
+    if (a.mode == MhcShardMode::kFfnOnly) mode_wire = 3u;
     const uint8_t tag[10] = {
         'M', 'H', 'S', '4',
-        1u,
+        mode_wire,
         static_cast<uint8_t>(a.onthefly_f32 ? 1u : 0u),
         static_cast<uint8_t>(a.paired ? 1u : 0u),
         static_cast<uint8_t>(a.p41a_terms ? 1u : 0u),
@@ -289,7 +337,7 @@ inline bool env_c1_mhc_paired() noexcept {
 inline ShardAgreement env_shard_agreement() noexcept {
     ShardAgreement a{};
     const bool behind_on = env_flag_bool_default_on("DS41_MHC_BEHIND_AR");
-    a.enabled        = behind_on && env_mhc_sharded();
+    a.mode           = behind_on ? env_mhc_sharded_mode() : MhcShardMode::kOff;
     a.onthefly_f32   = env_flag_bool_default_on("DS41_MHC_ONTHEFLY_FP32");
     a.paired         = env_c1_mhc_paired();
     a.p41a_terms     = env_flag_is_one(std::getenv("DS41_P41A_MHC_TERMS"));

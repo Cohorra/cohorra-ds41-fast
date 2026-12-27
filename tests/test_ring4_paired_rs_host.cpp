@@ -589,7 +589,8 @@ void test_decoupled_bands(int delay_us, bool paired) {
     const auto x = all_bands();
     on_ranks([&](int r) {
         std::atomic<int> signaled{0}, reduced{0}; // bands, counted from 1
-        uint64_t band_seq[3]{};
+        constexpr int kSlots = static_cast<int>(kGpuDirectRingSlots);
+        uint64_t band_seq[kGpuDirectRingSlots]{};
         const auto reach = [&](std::atomic<int>& a, int n) {
             const auto end = Clock::now() + std::chrono::seconds(20);
             while (a.load(std::memory_order_acquire) < n) {
@@ -602,7 +603,7 @@ void test_decoupled_bands(int delay_us, bool paired) {
             for (int b = 0; b < kBands; ++b) {
                 reach(signaled, b + 1);
                 if (delay_us && rng() % 4u == 0u) sleep_us(static_cast<int>(rng() % 300u));
-                const uint64_t seq = band_seq[b % 3];
+                const uint64_t seq = band_seq[b % kSlots];
                 if (paired) CHECK(ring4_host_paired_forward(c.ctrl(r), seq));
                 CHECK(ring_host_wait_slot(c.ctrl(r), seq));
                 Output out;
@@ -616,8 +617,8 @@ void test_decoupled_bands(int delay_us, bool paired) {
             if (delay_us && rng() % 4u == 0u) sleep_us(static_cast<int>(rng() % 300u));
             CHECK(ring_host_wait_send_credit(c.ctrl(r), next_seq(c, r)));
             stage(c, r, next_seq(c, r), x[size_t(b)][size_t(r)]);
-            reach(reduced, b == kBands - 1 ? b - 1 : b - 2); // the late fence, one band more at the tail
-            band_seq[b % 3] = signal(c, r, kBandQ, paired);
+            reach(reduced, b == kBands - 1 ? b - (kSlots - 2) : b - (kSlots - 1)); // the late fence, one band more at the tail
+            band_seq[b % kSlots] = signal(c, r, kBandQ, paired);
             signaled.store(b + 1, std::memory_order_release);
         }
         // No barrier in this op: it relies on the last band having retired the slot it writes to.
@@ -683,8 +684,16 @@ void test_coupled_bands() {
         for (int r = 0; r < 4; ++r) CHECK(posts_to(c.take_log(r), r ^ 2) == 0);
     }
     Cluster c(Options{});
-    on_ranks([&](int r) { CHECK(!coupled_bands(c, r, x, true, 200u)); });
-    for (int r = 0; r < 4; ++r) CHECK(c.ctrl(r)->fault & kRingStatusTimeout);
+    if constexpr (kGpuDirectRingSlots == 3u) {
+        on_ranks([&](int r) { CHECK(!coupled_bands(c, r, x, true, 200u)); });
+        for (int r = 0; r < 4; ++r) CHECK(c.ctrl(r)->fault & kRingStatusTimeout);
+    } else {
+        // With > 3 ring slots, reserving b + 2 reuses b + 2 - kGpuDirectRingSlots < b - 1,
+        // which was already reduced, so deferred pair-sum forwarding no longer deadlocks.
+        on_ranks([&](int r) { CHECK(coupled_bands(c, r, x, true, 5000u)); });
+        wait_drained(c);
+        for (int r = 0; r < 4; ++r) CHECK(posts_to(c.take_log(r), r ^ 2) == 0);
+    }
 }
 
 // Nobody gets past stage 1 without all four ranks, although no rank talks to its opposite.

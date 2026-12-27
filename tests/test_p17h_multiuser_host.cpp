@@ -344,7 +344,7 @@ void test_17h3_17h4_budgets_cost_model_and_graph_caches() {
 
     // 3c. DecodeGraphCacheT: 192 default capacity & >= 3 warmup hits for non-canonical drain shapes
     using DecCache = DecodeGraphCacheT<int, MockDestroyer>;
-    REQUIRE(DecCache::kDefaultMaxEntries == 192u);
+    REQUIRE(DecCache::kDefaultMaxEntries == 256u);
     REQUIRE(DecCache::kNonCanonicalWarmupHits == 3u);
     {
         int dec_destroyed = 0;

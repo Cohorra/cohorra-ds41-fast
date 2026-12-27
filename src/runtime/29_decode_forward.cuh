@@ -670,8 +670,13 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "forced prefill class: chunk or configuration does not qualify";
         return false;
     }
+    // Prompt scoring (ds41_engine_prompt_logprobs) has no LM head and no prompt length. Up to
+    // kDecodeGraphMaxM rows nothing else tells it from a decode pass, but its rows are a prompt: they
+    // run the prefill kernels at every row count, like a scored prompt of more rows.
+    const bool short_scoring =
+        skip_head && prompt_total_len == 0u && M <= kDecodeGraphMaxM && (M == 1 || contiguous_single_slot);
     const bool is_prefill_for_win =
-        (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
+        (prompt_total_len > 0u) || last_only_head || slice_tails_head || short_scoring || (M > kDecodeGraphMaxM);
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
@@ -680,7 +685,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
-    // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
+    // no prompt length, an LM head for every row and at most kDecodeGraphMaxM rows. Vision
     // chunks and handed-over layer states always belong to one slot and keep their path, with one
     // exception: the Engram store decides on SP by the row count alone, so a vision chunk from that
     // limit to 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
@@ -723,7 +728,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
     gin.max_m = cfg_.decode_max_m;
-    gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head;
+    gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head || short_scoring;
     struct ForwardPrefillScopeGuard {
         Ds41Tp4Runtime* rt;
         bool prev;
@@ -1286,9 +1291,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
     }
-    const bool is_prefill_chunk =
-        (M > 1) && (last_only_head || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && (positions[0] == 0 || M > kMaxSpecK + 1)));
+    const bool is_prefill_chunk = ds41::c1_wide15::classify_dspark_auto_seed_prefill(
+        M, last_only_head, do_head, prompt_total_len,
+        contiguous_single_slot, kv_pool_.has_any_spec_snapshot(),
+        (M > 0 && positions != nullptr) ? positions[0] : 0, kMaxSpecK);
     const bool auto_seed_dspark_win =
         has_dspark() && effective_dspark_win_kv() && (is_prefill_chunk || all_slots_unique);
 
@@ -1459,6 +1465,25 @@ bool Ds41Tp4Runtime::forward_tokens(
                         }
                         launched_graph = true;
                     } else if (decode_graphs_.should_capture_on_miss(skey)) {
+                        if (const uint64_t gfloor = env_graph_free_floor_mib(); gfloor > 0ULL) {
+                            uint64_t avail_mib = 0ULL;
+                            const size_t gmin = env_graph_min_keep();
+                            if (ds41::kv_vmm::read_proc_memavailable_mib_noalloc(avail_mib) &&
+                                avail_mib < gfloor && decode_graphs_.size() > gmin) {
+                                (void)cudaStreamSynchronize(stream_);
+                                const size_t n_ev = decode_graphs_.evict_under_pressure(/*max_evict=*/2u, gmin);
+                                if (n_ev > 0u) {
+                                    uint64_t after_mib = 0ULL;
+                                    (void)ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after_mib);
+                                    std::fprintf(stderr,
+                                        "[ds41-mem] rank=%d decode graph pressure evict=%zu held=%zu avail=%llu->%llu MiB (floor=%llu)\n",
+                                        weights_->rank(), n_ev, decode_graphs_.size(),
+                                        static_cast<unsigned long long>(avail_mib),
+                                        static_cast<unsigned long long>(after_mib),
+                                        static_cast<unsigned long long>(gfloor));
+                                }
+                            }
+                        }
                         cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
                         if (cap_begin == cudaSuccess) {
                             std::string cap_err;

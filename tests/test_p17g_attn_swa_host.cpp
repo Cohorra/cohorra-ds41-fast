@@ -224,7 +224,7 @@ static void test_m7_bucket_and_meta_slab() {
     // 1. M=7 is a first-class canonical bucket (captures immediately on 1st call, even under strict_buckets!)
     REQUIRE(is_canonical_decode_bucket(7));
     REQUIRE(next_canonical_decode_bucket(7) == 7);
-    REQUIRE(kCanonicalDecodeBuckets.size() == 24u);
+    REQUIRE(kCanonicalDecodeBuckets.size() == 26u);
 
     struct NoopDestroy { void operator()(int) const noexcept {} };
     DecodeGraphCacheT<int, NoopDestroy> cache(NoopDestroy{}, /*max_entries=*/96u, /*strict_buckets=*/true);

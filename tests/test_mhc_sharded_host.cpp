@@ -147,19 +147,27 @@ void test_env_parsers_and_priorities() {
               "flat priority range resolves to 0");
     }
 
-    // DS41_MHC_SHARDED parser (default ON = 1 attention-only, 0 rollback, malformed = off + warning)
-    CHECK(sh::parse_mhc_sharded(nullptr), "sharded unset -> on (attention-only)");
-    CHECK(sh::parse_mhc_sharded(""), "sharded empty -> on (attention-only)");
-    CHECK(sh::parse_mhc_sharded("1"), "sharded 1 -> on (attention-only)");
-    CHECK(!sh::parse_mhc_sharded("0"), "sharded 0 -> off rollback");
-    CHECK(!sh::parse_mhc_sharded("2"), "sharded 2 -> off (legacy mode removed)");
-    CHECK(!sh::parse_mhc_sharded("3"), "sharded 3 -> off (FFN mode removed)");
-    CHECK(!sh::parse_mhc_sharded("4"), "sharded 4 -> off");
-    CHECK(!sh::parse_mhc_sharded("1 "), "sharded '1 ' -> off");
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+    // DS41_MHC_SHARDED parser (default 2 = attention-only, 1 = attn+FFN, 3 = FFN-only, 0 = off, malformed = off)
+    CHECK(sh::parse_mhc_sharded_mode(nullptr) == sh::MhcShardMode::kAttnOnly, "sharded unset -> 2 (attn-only)");
+    CHECK(sh::parse_mhc_sharded_mode("") == sh::MhcShardMode::kAttnOnly, "sharded empty -> 2 (attn-only)");
+    CHECK(sh::parse_mhc_sharded_mode("2") == sh::MhcShardMode::kAttnOnly, "sharded 2 -> attn-only");
+    CHECK(sh::parse_mhc_sharded_mode("1") == sh::MhcShardMode::kBoth, "sharded 1 -> attn+FFN");
+    CHECK(sh::parse_mhc_sharded_mode("3") == sh::MhcShardMode::kFfnOnly, "sharded 3 -> FFN-only");
+    CHECK(sh::parse_mhc_sharded_mode("0") == sh::MhcShardMode::kOff, "sharded 0 -> off rollback");
+    CHECK(sh::parse_mhc_sharded_mode("4") == sh::MhcShardMode::kOff, "sharded 4 -> off");
+    CHECK(sh::parse_mhc_sharded_mode("1 ") == sh::MhcShardMode::kOff, "sharded '1 ' -> off");
+    CHECK(sh::parse_mhc_sharded(nullptr) && sh::parse_mhc_sharded("1") && sh::parse_mhc_sharded("2"),
+          "attention shard helper enabled for unset/1/2");
+    CHECK(!sh::parse_mhc_sharded("0") && !sh::parse_mhc_sharded("3"),
+          "attention shard helper disabled for 0/3");
+    CHECK(sh::shard_ffn_enabled(sh::MhcShardMode::kBoth) && sh::shard_ffn_enabled(sh::MhcShardMode::kFfnOnly),
+          "FFN shard helper enabled for 1/3");
+    CHECK(!sh::shard_ffn_enabled(sh::MhcShardMode::kOff) && !sh::shard_ffn_enabled(sh::MhcShardMode::kAttnOnly),
+          "FFN shard helper disabled for 0/2");
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1", "2", "3"}) {
         CHECK(sh::mhc_sharded_value_recognised(v), "sharded recognised value");
     }
-    for (const char* v : {"2", "3", "4", "1 ", "on"}) {
+    for (const char* v : {"4", "1 ", "on", "-1"}) {
         CHECK(!sh::mhc_sharded_value_recognised(v), "sharded unrecognised value warns");
     }
 }
@@ -181,6 +189,14 @@ void test_policy_and_digest() {
         sh::ShardPolicyInput c = ok;
         c.rows = m;
         CHECK(sh::can_shard(c), "valid decode config eligible for every M=1..8");
+        CHECK(sh::can_shard_ffn(c), "valid 4-rank decode config eligible for FFN shard M=1..8");
+    }
+    {
+        sh::ShardPolicyInput tp3 = ok;
+        tp3.world = 3;
+        tp3.rank2_balance = true;
+        CHECK(sh::can_shard(tp3), "TP3 + rank2_balance eligible for attn shard");
+        CHECK(!sh::can_shard_ffn(tp3), "TP3 rejected for FFN shard (4-rank byte AG only)");
     }
 
     auto reject = [&](auto mut, const char* msg) {
@@ -202,41 +218,53 @@ void test_policy_and_digest() {
 
     // Startup agreement digest
     const uint64_t base = 0x123456789abcdef0ULL;
-    const sh::ShardAgreement a_off{false, true, true, false, true, true};
-    const sh::ShardAgreement a_on{true, true, true, false, true, true};
-    const sh::ShardAgreement a_no_otf{true, false, true, false, true, true};
-    const sh::ShardAgreement a_unp{true, true, false, false, true, true};
-    const sh::ShardAgreement a_p41{true, true, true, true, true, true};
-    const sh::ShardAgreement a_no_fused{true, true, true, false, false, true};
-    const sh::ShardAgreement a_no_tc{true, true, true, false, true, false};
+    const sh::ShardAgreement a_off{sh::MhcShardMode::kOff, true, true, false, true, true};
+    const sh::ShardAgreement a_attn{sh::MhcShardMode::kAttnOnly, true, true, false, true, true};
+    const sh::ShardAgreement a_both{sh::MhcShardMode::kBoth, true, true, false, true, true};
+    const sh::ShardAgreement a_ffn{sh::MhcShardMode::kFfnOnly, true, true, false, true, true};
+    const sh::ShardAgreement a_no_otf{sh::MhcShardMode::kAttnOnly, false, true, false, true, true};
+    const sh::ShardAgreement a_unp{sh::MhcShardMode::kAttnOnly, true, false, false, true, true};
+    const sh::ShardAgreement a_p41{sh::MhcShardMode::kAttnOnly, true, true, true, true, true};
+    const sh::ShardAgreement a_no_fused{sh::MhcShardMode::kAttnOnly, true, true, false, false, true};
+    const sh::ShardAgreement a_no_tc{sh::MhcShardMode::kAttnOnly, true, true, false, true, false};
     const uint64_t d_off      = sh::fold_startup_agreement(base, a_off);
-    const uint64_t d_on       = sh::fold_startup_agreement(base, a_on);
+    const uint64_t d_on       = sh::fold_startup_agreement(base, a_attn);
+    const uint64_t d_both     = sh::fold_startup_agreement(base, a_both);
+    const uint64_t d_ffn      = sh::fold_startup_agreement(base, a_ffn);
     const uint64_t d_no_otf   = sh::fold_startup_agreement(base, a_no_otf);
     const uint64_t d_unp      = sh::fold_startup_agreement(base, a_unp);
     const uint64_t d_p41      = sh::fold_startup_agreement(base, a_p41);
     const uint64_t d_no_fused = sh::fold_startup_agreement(base, a_no_fused);
     const uint64_t d_no_tc    = sh::fold_startup_agreement(base, a_no_tc);
     CHECK(d_off == base, "off leaves startup digest unchanged");
-    CHECK(d_on != base, "enabled sharded attention alters digest");
+    CHECK(d_on != base && d_both != base && d_ffn != base, "all enabled shard modes alter digest");
+    CHECK(d_on != d_both && d_on != d_ffn && d_both != d_ffn,
+          "attn-only, both, and FFN-only produce distinct startup agreement digests");
     CHECK(d_on != d_no_otf && d_on != d_unp && d_on != d_p41 &&
           d_on != d_no_fused && d_on != d_no_tc,
           "every wire-eligibility flag alters startup agreement digest");
 
-    // Env agreement: default ON, obeys DS41_MHC_SHARDED=0 and DS41_MHC_BEHIND_AR=0
+    // Env agreement: default 2 (attn-only), obeys DS41_MHC_SHARDED={0,1,2,3} and DS41_MHC_BEHIND_AR=0
     ::unsetenv("DS41_MHC_SHARDED");
     ::unsetenv("DS41_MHC_BEHIND_AR");
     ::unsetenv("DS41_MHC_ONTHEFLY_FP32");
     ::unsetenv("DS41_C1_MHC_PAIRED");
     ::unsetenv("DS41_DECODE_FUSED");
     ::unsetenv("DS41_TC_DECODE_GEMV");
-    CHECK(sh::env_mhc_sharded(), "DS41_MHC_SHARDED defaults ON");
-    CHECK(sh::env_shard_agreement().enabled, "default env_shard_agreement is enabled");
+    CHECK(sh::env_mhc_sharded(), "DS41_MHC_SHARDED defaults ON (attn-only)");
+    CHECK(sh::env_mhc_sharded_mode() == sh::MhcShardMode::kAttnOnly, "default mode is kAttnOnly (2)");
+    CHECK(sh::env_shard_agreement().enabled(), "default env_shard_agreement is enabled");
+    CHECK(sh::env_shard_agreement().mode == sh::MhcShardMode::kAttnOnly, "default agreement mode is kAttnOnly");
 
     ::setenv("DS41_MHC_SHARDED", "0", 1);
-    CHECK(!sh::env_shard_agreement().enabled, "DS41_MHC_SHARDED=0 disables agreement");
+    CHECK(!sh::env_shard_agreement().enabled(), "DS41_MHC_SHARDED=0 disables agreement");
+    ::setenv("DS41_MHC_SHARDED", "1", 1);
+    CHECK(sh::env_shard_agreement().mode == sh::MhcShardMode::kBoth, "DS41_MHC_SHARDED=1 selects kBoth");
+    ::setenv("DS41_MHC_SHARDED", "3", 1);
+    CHECK(sh::env_shard_agreement().mode == sh::MhcShardMode::kFfnOnly, "DS41_MHC_SHARDED=3 selects kFfnOnly");
     ::setenv("DS41_MHC_SHARDED", "1", 1);
     ::setenv("DS41_MHC_BEHIND_AR", "0", 1);
-    CHECK(!sh::env_shard_agreement().enabled, "BEHIND_AR=0 disables sharded agreement");
+    CHECK(!sh::env_shard_agreement().enabled(), "BEHIND_AR=0 disables sharded agreement");
     ::setenv("DS41_MHC_BEHIND_AR", "1", 1);
     ::setenv("DS41_MHC_ONTHEFLY_FP32", "0", 1);
     ::setenv("DS41_C1_MHC_PAIRED", "0", 1);
@@ -244,7 +272,7 @@ void test_policy_and_digest() {
     ::setenv("DS41_TC_DECODE_GEMV", "0", 1);
     {
         const auto env_a = sh::env_shard_agreement();
-        CHECK(env_a.enabled &&
+        CHECK(env_a.enabled() && env_a.mode == sh::MhcShardMode::kBoth &&
               !env_a.onthefly_f32 && !env_a.paired &&
               !env_a.decode_fused && !env_a.tc_decode_gemv,
               "env_shard_agreement reflects all wire-eligibility env flags");

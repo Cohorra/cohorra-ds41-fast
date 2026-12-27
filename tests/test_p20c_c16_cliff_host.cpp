@@ -202,7 +202,7 @@ void test_p17i_c16_bucket_audit() {
     using namespace ds41;
     using namespace ds41::runtime;
 
-    static_assert(kCanonicalDecodeBuckets.size() == 24u, "24 canonical buckets incl. M=36");
+    static_assert(kCanonicalDecodeBuckets.size() == 26u, "26 canonical buckets incl. M=36, 72, 112");
     static_assert(kCanonicalDecodeBuckets.size() == GlobalScoredPrefixBudget::kCanonicalSnapBuckets.size(),
                   "DecodeGraph and B18 bucket tables must match");
     for (size_t i = 0; i < kCanonicalDecodeBuckets.size(); ++i) {

@@ -237,7 +237,7 @@ inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram, int wor
     return {qa, kv, as_rows(wqb_tail)};
 }
 
-// ---- DS41_TP3_WQB_FULL_L2PF ----
+// ---- DS41_TP3_WQB_FULL_L2PF (+ opt-in DS41_A3_WQB_L2PF_16 for TP4 9..16 rows) ----
 inline constexpr int kWqbFullMinM = 9;
 inline constexpr int kWqbFullMaxM = 42; // the row limit of every AllReduce wait prefetch
 
@@ -245,10 +245,22 @@ inline bool wqb_full_enabled() noexcept {
     static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_TP3_WQB_FULL_L2PF"), true);
     return on;
 }
-inline constexpr bool wqb_full_on(bool enabled, int world, int M) noexcept {
-    return enabled && world == 3 && M >= kWqbFullMinM && M <= kWqbFullMaxM;
+inline constexpr bool parse_a3_wqb_l2pf_16(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
 }
-inline bool wqb_full(int world, int M) noexcept { return wqb_full_on(wqb_full_enabled(), world, M); }
+inline bool a3_wqb_l2pf_16_enabled() noexcept {
+    static const bool on = parse_a3_wqb_l2pf_16(std::getenv("DS41_A3_WQB_L2PF_16"));
+    return on;
+}
+inline constexpr bool wqb_full_on(bool enabled, int world, int M, bool tp4_9_16 = false) noexcept {
+    if (!enabled || M < kWqbFullMinM) return false;
+    if (world == 3) return M <= kWqbFullMaxM;
+    if (world == 4) return tp4_9_16 && M <= kAgWqbMaxM;
+    return false;
+}
+inline bool wqb_full(int world, int M) noexcept {
+    return wqb_full_on(wqb_full_enabled(), world, M, a3_wqb_l2pf_16_enabled());
+}
 
 // The slice in whole `unit`s: up to `cap` bytes from its start, then up to `cap` bytes behind those.
 struct SpanPair {

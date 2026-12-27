@@ -881,7 +881,7 @@ __global__ void ds41_ring_wormhole_begin_op_kernel(
     ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
 }
 
-template <bool USE_PDL = false>
+template <bool USE_PDL = false, bool LAUNCH_BEFORE_WAIT = false>
 __global__ void ds41_ring_wormhole_wait_waves_1warp_kernel(
     ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -899,6 +899,12 @@ __global__ void ds41_ring_wormhole_wait_waves_1warp_kernel(
     if (blockDim.x > 32u) __syncthreads();
 
     ds41::decode_moe_opt::detail::pdl_wait<USE_PDL>();
+    // Opt-in DS41_A3_PDL_SIDE_WORMHOLE=1: start downstream consumer CTAs before the RDMA spin loop
+    // so CTA launch + read-only weight preloads overlap the wait while griddepcontrol.wait holds
+    // all ring/RX reads strictly until this wait kernel exits.
+    if constexpr (USE_PDL && LAUNCH_BEFORE_WAIT) {
+        ds41::decode_moe_opt::detail::pdl_launch_dependents<true>();
+    }
 
     if (tid < 32u) {
         bool ok = true;
@@ -959,7 +965,9 @@ __global__ void ds41_ring_wormhole_wait_waves_1warp_kernel(
     }
 
     if (blockDim.x > 32u) __syncthreads();
-    ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
+    if constexpr (!LAUNCH_BEFORE_WAIT) {
+        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
+    }
 }
 
 template <bool USE_PDL = false>
@@ -1192,7 +1200,7 @@ inline cudaError_t launch_ring_wormhole_wait_and_unpack(
 //   (`WORMHOLE_2WAVE_RS_F32_AG_BF16`: symmetric 2560+2560 & asymmetric 4096+1024)
 //   Keeps 4-wave 1280/320 kernels above 100% untouched!
 // ============================================================================
-template <bool USE_PDL = false>
+template <bool USE_PDL = false, bool LAUNCH_BEFORE_WAIT = false>
 __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
     ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1211,6 +1219,9 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
     if (blockDim.x > 32u) __syncthreads();
 
     ds41::decode_moe_opt::detail::pdl_wait<USE_PDL>();
+    if constexpr (USE_PDL && LAUNCH_BEFORE_WAIT) {
+        ds41::decode_moe_opt::detail::pdl_launch_dependents<true>();
+    }
 
     if (tid < 32u) {
         bool ok = true;
@@ -1276,7 +1287,9 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
     }
 
     if (blockDim.x > 32u) __syncthreads();
-    ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
+    if constexpr (!LAUNCH_BEFORE_WAIT) {
+        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
+    }
 }
 
 // STRIPE_TAIL: wave 1 arrived as four FP32 copies (3840 + 1280 columns) and is summed here.

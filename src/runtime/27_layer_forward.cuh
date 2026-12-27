@@ -477,6 +477,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     namespace mbar = ds41::mhc_behind_ar;
     namespace msh  = ds41::mhc_sharded;
     mhc_attn_tx_forked_ = false;
+    mhc_ffn_comm_ok_    = true;
     mhc_side_err_       = cudaSuccess;
     mhc_side_err_what_  = nullptr;
     auto record_mhc_side_err = [this](cudaError_t e, const char* what) {
@@ -561,6 +562,21 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         shard_comm_ready,
         tp3_mhc_balance_,
     });
+    const bool shard_ffn = msh::can_shard_ffn({
+        msh::shard_ffn_enabled(mhc_shard_mode_),
+        binv_mhc_smallm,
+        defer_ffn_mhc,
+        mhc_onthefly_fp32_,
+        p41a_terms_env,
+        paired_mhc_env,
+        M,
+        H,
+        weights_->world_size(),
+        shard_comm_ready && (ev_mhc_join_ffn_ != nullptr) && (d_mhc_ffn_rx_ != nullptr) &&
+            comm_.allgather_decode_bytes_graph_capturable &&
+            static_cast<bool>(comm_.allgather_decode_bytes),
+        false,
+    });
     auto shard_attn_rx = [&](cudaStream_t s) {
         const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
         launch_mhc_shard_rx(
@@ -616,8 +632,10 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         mbar::DeferredMhcTask<cudaStream_t>& attn;
         mbar::DeferredMhcTask<cudaStream_t>& ffn;
         ~MhcForkJoinGuard() {
-            rt->mhc_core_fork_task_ = nullptr;
-            rt->mhc_shard_req_      = MhcShardReq{};
+            rt->mhc_core_fork_task_       = nullptr;
+            rt->mhc_ffn_fork_task_        = nullptr;
+            rt->mhc_ffn_pre_w2_join_task_ = nullptr;
+            rt->mhc_shard_req_            = MhcShardReq{};
             bool cleanup_failed = false;
             if (rt->mhc_attn_tx_forked_ && rt->s_mhc_ != nullptr && rt->ev_mhc_shard_tx_done_ != nullptr) {
                 const cudaError_t rec_err = cudaEventRecord(rt->ev_mhc_shard_tx_done_, rt->s_mhc_);
@@ -1243,7 +1261,37 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (defer_ffn_mhc) {
-            if (!arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
+            if (shard_ffn) {
+                const auto ops = make_mhc_side_ops(ev_mhc_join_ffn_);
+                const int rank_ffn = weights_->rank();
+                ffn_mhc_task.arm_side([&, rsqrt_h4b, rank_ffn](cudaStream_t s) {
+                    mark_mhc(s, p38a::MoeMhcStart);
+                    const size_t q_floats = static_cast<size_t>(M) * msh::kPayloadFloatsPerRow;
+                    const size_t q_bytes  = static_cast<size_t>(M) * msh::kPayloadBytesPerRow;
+                    float* self_slice = d_mhc_ffn_rx_ + static_cast<size_t>(rank_ffn) * q_floats;
+                    rt_mhc_shard_split30_buf_kernel<<<dim3(msh::kShardGridX, 1, msh::kShardGridZ), 128, 0, s>>>(
+                        d_h4_b_, static_cast<const float*>(lw.hc_ffn_fn.data),
+                        d_mhc_split_scratch_, d_mhc_shard_grp_ctr_, self_slice, M, H, rank_ffn);
+                    const cudaError_t e_tx = cudaGetLastError();
+                    if (e_tx != cudaSuccess) {
+                        record_mhc_side_err(e_tx, "rt_mhc_shard_split30_buf_kernel");
+                        return;
+                    }
+                    if (!comm_.allgather_decode_bytes(self_slice, d_mhc_ffn_rx_, q_bytes, s)) {
+                        mhc_ffn_comm_ok_ = false;
+                        return;
+                    }
+                    rt_mhc_shard_buf_sinkhorn_kernel<<<1, 128, 0, s>>>(
+                        d_mhc_ffn_rx_, M, rsqrt_h4b,
+                        lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+                        lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                        d_pre_mix, d_hc_post_, d_hc_comb_);
+                    record_mhc_side_err(cudaGetLastError(), "rt_mhc_shard_buf_sinkhorn_kernel");
+                    mark_mhc(s, p38a::MoeMhcEnd);
+                }, ops);
+                mhc_ffn_fork_task_        = &ffn_mhc_task;
+                mhc_ffn_pre_w2_join_task_ = &ffn_mhc_task;
+            } else if (!arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
                 mark_mhc(s, p38a::MoeMhcStart);
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
@@ -1322,6 +1370,10 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                           use_direct_moe_ag, use_skip_h4b ? d_sub_out_band_bf16_ : nullptr,
                           ffn_ar_cb ? &ffn_ar_cb : nullptr,
                           &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready)) {
+        return false;
+    }
+    if (!mhc_ffn_comm_ok_) {
+        if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
         return false;
     }
 

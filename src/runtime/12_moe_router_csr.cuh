@@ -837,7 +837,7 @@ __global__ void rt_moe_pack_csr_kernel(
 
     // Fast O(n_pairs / 32) zero-atomic deterministic chunked scatter for prefill!
     constexpr int CHUNKS = 32;
-    __shared__ uint16_t sm_ccnt[CHUNKS][kNumRoutedExperts]; // 32 * 384 * 2B = 24 KB
+    alignas(16) __shared__ uint16_t sm_ccnt[CHUNKS][kNumRoutedExperts]; // 32 * 384 * 2B = 24 KB
 
     uint32_t* cc32 = reinterpret_cast<uint32_t*>(sm_ccnt);
     for (int i = tid; i < (CHUNKS * kNumRoutedExperts) / 2; i += 256) cc32[i] = 0u;

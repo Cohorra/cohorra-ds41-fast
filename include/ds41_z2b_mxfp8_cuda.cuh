@@ -709,7 +709,11 @@ __device__ __forceinline__ void signal_wormhole_cta_done(
         (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
     if (wh_sink.ring_ctrl != nullptr && wh_sink.ring_ds != nullptr) {
         if (wh_sink.ring_ds->fault_cached != 0u) return;
-        __threadfence_system();
+        if (wh_sink.ar_fence1) {
+            __threadfence();
+        } else {
+            __threadfence_system();
+        }
         __syncthreads();
         if (threadIdx.x == 0u) {
             if (ds41::prim::last_arrival_gpu(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
@@ -1194,7 +1198,7 @@ void z2b_mxfp8_decode_wide_allwarp_kernel(
         __nv_bfloat16 smC_bf[M_TILE][WN * 8];
     } sm_io;
     auto& smA = sm_io.smA;
-    __shared__             uint8_t  smSFA[2][M_TILE][K_BLKS];
+    __shared__ alignas(16) uint8_t  smSFA[2][M_TILE][K_BLKS];
     __shared__ alignas(16) uint32_t sm_esc[WN][kEscStride];
 
     const uint32_t gl    = static_cast<uint32_t>(blockIdx.z);
@@ -1533,7 +1537,7 @@ void z2b_mxfp8_decode_tide_sma_kernel(
     constexpr int K_U4    = 8;
 
     __shared__ alignas(16) uint4    smA[2][M_TILE][K_U4];
-    __shared__             uint8_t  smSFA[2][M_TILE][K_BLKS];
+    __shared__ alignas(16) uint8_t  smSFA[2][M_TILE][K_BLKS];
     __shared__ alignas(16) uint32_t sm_esc[WN][ESC_CAP + 8u];
 
     const uint32_t gl      = static_cast<uint32_t>(blockIdx.z);
@@ -1987,7 +1991,7 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
     }
 
     __shared__ alignas(16) uint4    smA[2][M_TILE][8];
-    __shared__             uint8_t  smSFA[2][M_TILE][4];
+    __shared__ alignas(16) uint8_t  smSFA[2][M_TILE][4];
     __shared__ alignas(16) uint32_t sm_esc[4][ESC_CAP + 8u];
     const uint32_t g = lane >> 2u, t = lane & 3u;
     const uint32_t n_local = bid * 32u + warp * 8u;
@@ -2665,6 +2669,14 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
                     positions, freqs32, static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                     ds41::wormhole::WormholeEpilogueSink{});
             }
+            if (W.max_rowtile_words <= 1280u) {
+                return ptx::launch_pdl_if(
+                    PDL, grid, dim3(128u), 0u, stream,
+                    z2b_mxfp8_decode_tide_sma_kernel<true, 4, MT, 1280u, 3, false, 1, HEAD_DIM, PDL>,
+                    A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                    positions, freqs32, static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                    ds41::wormhole::WormholeEpilogueSink{});
+            }
             return cudaErrorNotSupported;
         };
         if (use_m8) {
@@ -2839,6 +2851,14 @@ inline cudaError_t launch_z2b_shared_w2_decode(
                     static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
                     done_arrive_ctr, done_flag, wh_sink);
             }
+            if (W.max_rowtile_words <= 640u) {
+                return ptx::launch_pdl_if(
+                    PDL, grid, dim3(128u), 0u, stream,
+                    z2b_mxfp8_decode_tide_sma_kernel<false, 4, MT, 640u, 4, ODD, 0, 512, PDL>,
+                    A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                    static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
+                    done_arrive_ctr, done_flag, wh_sink);
+            }
             return cudaErrorNotSupported;
         };
         if (is_odd_p) {
@@ -2905,6 +2925,12 @@ inline cudaError_t launch_z2b_rides_idx_wqb_plus_iw(
             return ptx::launch_pdl_if(
                 PDL, grid, dim3(128u), 0u, stream,
                 z2b_rides_idx_wqb_plus_iw_kernel<MT, 640u, 4, PDL>,
+                qr_fp8, qr_sc, W_idx, iq_out, positions, freqs32, X_in, W_iw, iw_out, iw_scale, M);
+        }
+        if (W_idx.max_rowtile_words <= 1280u) {
+            return ptx::launch_pdl_if(
+                PDL, grid, dim3(128u), 0u, stream,
+                z2b_rides_idx_wqb_plus_iw_kernel<MT, 1280u, 3, PDL>,
                 qr_fp8, qr_sc, W_idx, iq_out, positions, freqs32, X_in, W_iw, iw_out, iw_scale, M);
         }
         return cudaErrorNotSupported;

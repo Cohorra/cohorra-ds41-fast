@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <functional>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -77,6 +78,12 @@ public:
             };
             for (int c : reserved) {
                 if (c >= 0 && c < CPU_SETSIZE) CPU_CLR(c, &filtered);
+            }
+            // Also reserve X925 P-cores {17, 18, 19} (sparknet-proxy/sparknet-mesh) on 20-core GB10
+            // so HostWorkerPool stays cleanly on the 10 A725 cores {0-4, 10-14}.
+            if (CPU_COUNT(&worker_affinity_) >= 20) {
+                const int sparknet_pcores[3] = {17, 18, 19};
+                for (int c : sparknet_pcores) CPU_CLR(c, &filtered);
             }
             if (CPU_COUNT(&filtered) >= 4) {
                 worker_affinity_ = filtered;
@@ -143,9 +150,19 @@ public:
 
     void stop() {
         std::lock_guard<std::mutex> call_lk(call_mu_);
+        if (started_) join_workers();
+    }
+
+    // Test hook: worker `wid` cannot be started, once.
+    void fail_next_start(int wid) {
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        fail_start_ = wid;
+    }
+
+private:
+    void join_workers() {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!started_) return;
             stopping_ = true;
             ++gen_;
         }
@@ -158,13 +175,21 @@ public:
         stopping_ = false;
     }
 
-private:
     void ensure_started() {
         if (started_) return;
         stopping_ = false;
         workers_.reserve(static_cast<size_t>(total_threads_ - 1));
-        for (int wid = 1; wid < total_threads_; ++wid) {
-            workers_.emplace_back([this, wid]() { worker_loop(wid); });
+        try {
+            for (int wid = 1; wid < total_threads_; ++wid) {
+                if (wid == fail_start_) {
+                    fail_start_ = 0;
+                    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+                }
+                workers_.emplace_back([this, wid]() { worker_loop(wid); });
+            }
+        } catch (...) { // all or none: a thread nobody joins ends the process, and the next try would start its number again
+            join_workers();
+            throw;
         }
         started_ = true;
     }
@@ -174,6 +199,7 @@ private:
         if (has_worker_affinity_) {
             (void)::sched_setaffinity(0, sizeof(worker_affinity_), &worker_affinity_);
         }
+        (void)ds41::gb10::reset_thread_uclamp_min();
 #endif
         uint64_t seen_gen = 0u;
         for (;;) {
@@ -202,7 +228,8 @@ private:
     }
 
     int total_threads_ = 8;
-    bool started_ = false;
+    bool started_ = false;  // under call_mu_
+    int  fail_start_ = 0;
     bool stopping_ = false;
     uint64_t gen_ = 0u;
     const std::function<void(size_t, size_t)>* cur_fn_ = nullptr;

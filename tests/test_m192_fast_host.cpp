@@ -170,16 +170,16 @@ static void prices() {
         CHECK(wide.forward_ms(193, c) == wide.forward_ms(192, c));
     }
 
-    // "wide:" is read only with the bit, replaces the five prices, and is all or nothing.
+    // "wide:" is read only with the bit, replaces the seven prices ({72,80,96,112,128,160,192}), and is all or nothing.
     pb::CostTable t = flat;
-    CHECK(!t.parse("wide:1,2,3,4,5") && t.equals(flat));
+    CHECK(!t.parse("wide:1,2,3,4,5,6,7") && t.equals(flat));
     t = wide;
-    CHECK(t.parse("tail:0.7;wide:10,20,40,60,70;16:40,50,52,60,64,70,80,95,110"));
-    CHECK(t.wide_ms[0] == 10.0f && t.wide_ms[4] == 70.0f && t.tail_ms_per_row == 0.7f && t.forward_ms(64, 16) == 110.0f);
+    CHECK(t.parse("tail:0.7;wide:5,10,20,30,40,60,70;16:40,50,52,60,64,70,80,95,110"));
+    CHECK(t.wide_ms[0] == 5.0f && t.wide_ms[6] == 70.0f && t.tail_ms_per_row == 0.7f && t.forward_ms(64, 16) == 110.0f);
     CHECK(t.forward_ms(160, 16) == 170.0f && t.forward_ms(144, 16) == 160.0f && t.digest() != wide.digest());
     const pb::CostTable before = t;
-    for (const char* bad : {"wide:", "wide:1,2,3,4", "wide:1,2,3,4,5,6", "wide:2,1,3,4,5", "wide:0,1,2,3,4", "wide:1,2,3,4,x",
-                            "wide:1,2,3,4,5x", "wid:1,2,3,4,5"})
+    for (const char* bad : {"wide:", "wide:1,2,3,4,5,6", "wide:1,2,3,4,5,6,7,8", "wide:2,1,3,4,5,6,7",
+                            "wide:0,1,2,3,4,5,6", "wide:1,2,3,4,5,6,x", "wide:1,2,3,4,5,6,7x", "wid:1,2,3,4,5,6,7"})
         CHECK(!t.parse(bad) && t.equals(before));
 
     // 64 streams with a good first and a fair second draft, at most 160 rows: at the flat price 160 rows
@@ -200,8 +200,8 @@ static void prices() {
         const auto c = pb::Config::from_env(m192::parse(v));
         CHECK(c.cost.wide && c.table_digest() != 0u);
     }
-    setenv("DS41_PROFILED_BUDGET_TABLE", "wide:10,20,40,60,70", 1);
-    CHECK(!pb::Config::from_env(128u).table_rejected && pb::Config::from_env(128u).cost.wide_ms[2] == 40.0f);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "wide:5,10,20,30,40,60,70", 1);
+    CHECK(!pb::Config::from_env(128u).table_rejected && pb::Config::from_env(128u).cost.wide_ms[4] == 40.0f);
     CHECK(pb::Config::from_env(0u).table_rejected && pb::Config::from_env(0u).table_digest() == 0u);
     unsetenv("DS41_PROFILED_BUDGET_TABLE");
 

@@ -2646,10 +2646,51 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                      (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
                 const bool p12_wob_ok = p12_wob_shape_ok && (!wob_wide || use_wormhole_wob);
                 ds41::wormhole::WormholeEpilogueSink wh_wob_sink{};
+                bool wh_begin_side_pending = false;
+                struct WhBeginSideJoinGuard {
+                    cudaStream_t main_s;
+                    cudaEvent_t  ev_done;
+                    bool*        pending;
+                    bool*        aux_used;
+                    ~WhBeginSideJoinGuard() {
+                        if (pending && *pending && main_s && ev_done) {
+                            if (cudaStreamWaitEvent(main_s, ev_done, 0) == cudaSuccess && aux_used) {
+                                *aux_used = false;
+                            }
+                            *pending = false;
+                        }
+                    }
+                } wh_begin_side_guard{stream_, ev_aux_idle_, &wh_begin_side_pending, &aux_stream_used_};
                 if (use_wormhole_wob) {
-                    if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, stream_)) {
-                        if (err_out) *err_out = "TP4 Wormhole wo_b begin_op failed";
-                        return false;
+                    // Gate strictly on !aux_stream_used_ so wormhole_begin_op NEVER queues behind
+                    // unjoined paced attn_window_l2pf work on s_aux_ and stalls wo_b!
+                    const bool wh_side_stream = ds41::wormhole::can_use_side_stream_wormhole_begin(
+                        ds41::wormhole::env_a3_pdl_side_wormhole(),
+                        aux_stream_used_,
+                        s_aux_ != nullptr,
+                        ev_l2pf_trigger_ != nullptr,
+                        ev_aux_idle_ != nullptr);
+                    if (wh_side_stream) {
+                        // Fork s_aux_ after stream_ so prior collectives finish before wormhole_begin_op,
+                        // overlap begin_op with wo_a, and join stream_ right before wo_b consumes the slot.
+                        if (!check_cuda(cudaEventRecord(ev_l2pf_trigger_, stream_), "wh begin side fork record", err_out) ||
+                            !check_cuda(cudaStreamWaitEvent(s_aux_, ev_l2pf_trigger_, 0), "wh begin side fork wait", err_out)) {
+                            return false;
+                        }
+                        aux_stream_used_ = true;
+                        if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, s_aux_)) {
+                            if (err_out) *err_out = "TP4 Wormhole wo_b side-stream begin_op failed";
+                            return false;
+                        }
+                        if (!check_cuda(cudaEventRecord(ev_aux_idle_, s_aux_), "wh begin side done record", err_out)) {
+                            return false;
+                        }
+                        wh_begin_side_pending = true;
+                    } else {
+                        if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, stream_)) {
+                            if (err_out) *err_out = "TP4 Wormhole wo_b begin_op failed";
+                            return false;
+                        }
                     }
                     wh_wob_armed = true;
                     wh_wob_armed_high_m = wh_wob_high_m;
@@ -2659,6 +2700,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     wh_wob_sink.tx_layout = wh_wob_high_m
                         ? ds41::wormhole::WormholeTxLayout::WAVE_SUBQ_MAJOR
                         : ds41::wormhole::WormholeTxLayout::WAVE_MAJOR;
+                    wh_wob_sink.ar_fence1 = ds41::wormhole::env_ar_fence1();
                 } else if (p12_wob_ok && (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
                            (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) && tp_policy_.direct_mr &&
                            comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
@@ -2725,6 +2767,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     "run_attention_sublayer wo_a", err_out)) return false;
                 }
                 mark(p38a::WoA);
+                if (wh_begin_side_pending) {
+                    if (!check_cuda(cudaStreamWaitEvent(stream_, ev_aux_idle_, 0), "wh begin side join before wo_b", err_out)) {
+                        return false;
+                    }
+                    wh_begin_side_pending = false;
+                    aux_stream_used_ = false;
+                }
                 if (use_sp_wo_a2a) {
                     // Pass 14D/15M: 9.70x Token-Owner All-to-All (supports both Block-SP and Cyclic-4 SP!)
                     uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_q_local_);

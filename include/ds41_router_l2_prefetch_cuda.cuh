@@ -657,6 +657,7 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                 atomicAdd(&sm_counts[my_id], 1);
             }
         }
+        __syncwarp();
         if (M == 1) {
             // Ultra-fast M == 1 direct CSR: 6 distinct experts already sorted ascending by rank!
             if (warp_id == 0 && lane < kCertRouterTopK) {

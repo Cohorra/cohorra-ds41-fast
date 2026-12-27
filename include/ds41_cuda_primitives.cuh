@@ -39,6 +39,17 @@
 #else
 #define DS41_HAS_PTX92_DEQUANT 0
 #endif
+// Native 1-instruction SM12x PTX 8.7 hardware ops available on stock CUDA 13.0+
+// (cvt.rp.ue8m0x2.f32, cvt.rn.satfinite.e4m3x2.f32, cvt.rn.satfinite.e2m1x2.f32, redux.sync.max.u32).
+// Strictly excludes multi-instruction emulated bf16x2 <-> fp8/fp4 bridges that regress decode on CUDA 13.0.
+#if defined(__CUDA_ARCH__) && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)) && \
+    (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ < 1300) && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 13)
+#define DS41_HAS_SM12X_PTX87_QUANT 1
+#else
+#define DS41_HAS_SM12X_PTX87_QUANT 0
+#endif
 
 namespace ds41::prim {
 
@@ -105,7 +116,7 @@ DS41_PRIM uint8_t ue8m0_from_amax_fp8_stock(float amax) {
 }
 
 DS41_PRIM uint8_t ue8m0_from_amax_fp8(float amax) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     // raw is in [~2.23e-7, ~7.60e35] for all finite/NaN amax (exp in [104, 246])
     // and +Inf iff amax == +Inf. Non-saturating cvt.rp.ue8m0x2.f32 maps +Inf -> 255
     // and computes exact ceil(log2(raw)) + 127 on all finite inputs (0-ULP across 2^32).
@@ -119,7 +130,7 @@ DS41_PRIM uint8_t ue8m0_from_amax_fp8(float amax) {
 }
 
 DS41_PRIM uint16_t ue8m0x2_from_amax_fp8(float amax0, float amax1) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     const float raw0 = fmaxf(amax0, 1e-4f) * (1.0f / 448.0f);
     const float raw1 = fmaxf(amax1, 1e-4f) * (1.0f / 448.0f);
     uint16_t sf01;
@@ -135,7 +146,7 @@ DS41_PRIM uint8_t ue8m0_from_amax_fp4(float amax) {
     // 6.0 * 2^-126
     const float min_val = 6.0f * __uint_as_float(1u << 23);
     float raw = fmaxf(amax, min_val) * (1.0f / 6.0f);
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     // raw is in [2^-126, ~5.67e37] for all finite/NaN amax (exp in [1, 252])
     // and +Inf iff amax == +Inf. Non-saturating cvt.rp.ue8m0x2.f32 is 0-ULP across 2^32.
     uint16_t sf;
@@ -239,7 +250,7 @@ DS41_PRIM uint8_t bf16_scale_to_fp8_e4m3_clamped(__nv_bfloat16 b, uint32_t inv_b
 
 // Packed FP32 -> E4M3x2 (clamped: NaN -> +448.0 = 0x7E; preserves FP32 precision, no BF16 double-round).
 DS41_PRIM uint16_t float2_to_fp8_e4m3x2_clamped(float lo, float hi) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     const float clo = fminf(448.0f, lo);
     const float chi = fminf(448.0f, hi);
     uint16_t out;
@@ -253,7 +264,7 @@ DS41_PRIM uint16_t float2_to_fp8_e4m3x2_clamped(float lo, float hi) {
 
 // Packed FP32 -> E4M3x2 (unclamped: preserves NaN classification matching scalar __nv_fp8_e4m3).
 DS41_PRIM uint16_t float2_to_fp8_e4m3x2_unclamped(float lo, float hi) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     uint16_t out;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(hi), "f"(lo));
     return out;
@@ -297,7 +308,7 @@ DS41_PRIM __nv_bfloat16 fp8_e4m3_ue8m0_to_bf16(uint8_t q, uint8_t sc_byte) {
 //   - __fadd_rn(x, 0.0f) canonicalizes -0.0f -> +0.0f (nibble 0) while keeping -0.1f negative (nibble 8).
 //   - fminf(6.0f, ...) maps any NaN -> +6.0f (nibble 7); .satfinite maps <-6/-Inf -> -6 (0xF).
 DS41_PRIM uint8_t float_to_fp4_e2m1_nibble(float scaled) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     const float c = fminf(6.0f, __fadd_rn(scaled, 0.0f));
     uint16_t pk;
     asm(
@@ -328,7 +339,7 @@ DS41_PRIM uint8_t float_to_fp4_e2m1_nibble(float scaled) {
 }
 
 DS41_PRIM uint8_t float2_to_fp4_e2m1x2(float lo, float hi) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     const float clo = fminf(6.0f, __fadd_rn(lo, 0.0f));
     const float chi = fminf(6.0f, __fadd_rn(hi, 0.0f));
     uint16_t pk;
@@ -351,7 +362,7 @@ DS41_PRIM uint32_t float8_to_fp4_e2m1x8_u32(
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     const float c0 = fminf(6.0f, __fadd_rn(v0, 0.0f));
     const float c1 = fminf(6.0f, __fadd_rn(v1, 0.0f));
     const float c2 = fminf(6.0f, __fadd_rn(v2, 0.0f));
@@ -386,15 +397,8 @@ DS41_PRIM float fp4_e2m1_nibble_to_float(uint8_t nib) {
 #if DS41_HAS_PTX92_DEQUANT
     const uint16_t pk = static_cast<uint16_t>(nib & 0xFu);
     uint32_t bf2_u32;
-    asm(
-        "{\n\t"
-        ".reg .b8 b0, b1;\n\t"
-        "mov.b16 {b0, b1}, %1;\n\t"
-        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
-        "}"
-        : "=r"(bf2_u32)
-        : "h"(pk)
-    );
+    asm("{\n\t.reg .b8 b0, b1;\n\tmov.b16 {b0, b1}, %1;\n\tcvt.rn.bf16x2.e2m1x2 %0, b0;\n\t}"
+        : "=r"(bf2_u32) : "h"(pk));
     return __bfloat162float(__low2bfloat16(u32_to_bf16x2(bf2_u32)));
 #else
     static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -404,22 +408,7 @@ DS41_PRIM float fp4_e2m1_nibble_to_float(uint8_t nib) {
 }
 
 DS41_PRIM float quant_fp4_e2m1_scalar(float scaled) {
-#if DS41_HAS_PTX92_DEQUANT
-    const float c = fminf(6.0f, __fadd_rn(scaled, 0.0f));
-    uint32_t bf2_u32;
-    asm(
-        "{\n\t"
-        ".reg .b8 q;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 q, %1, %2;\n\t"
-        "cvt.rn.bf16x2.e2m1x2 %0, q;\n\t"
-        "}"
-        : "=r"(bf2_u32)
-        : "f"(0.0f), "f"(c)
-    );
-    return __bfloat162float(__low2bfloat16(u32_to_bf16x2(bf2_u32)));
-#else
     return fp4_e2m1_nibble_to_float(float_to_fp4_e2m1_nibble(scaled));
-#endif
 }
 
 // Full-warp (32-lane, 0xFFFFFFFF) non-negative FP32 amax reduction via redux.sync.max.u32.
@@ -427,7 +416,7 @@ DS41_PRIM float quant_fp4_e2m1_scalar(float scaled) {
 // NaN-to-0 guard maps NaN (> 0x7F800000u) -> 0u (+0.0f) while preserving +Inf (0x7F800000u),
 // giving 0-ULP bit-exact results for every caller feeding ue8m0_from_amax_fp8 / ue8m0_from_amax_fp4.
 DS41_PRIM float warp_amax_f32_full(float v) {
-#if DS41_HAS_PTX92_DEQUANT
+#if DS41_HAS_SM12X_PTX87_QUANT
     uint32_t b = __float_as_uint(fabsf(v));
     b = (b > 0x7F800000u) ? 0u : b;
     uint32_t m;

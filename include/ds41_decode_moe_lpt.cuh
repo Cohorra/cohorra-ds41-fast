@@ -369,6 +369,17 @@ inline constexpr bool c1_moe_pdl_redasync_supported(
     return use_pdl && c1_w1w3 && c1_w2 && c1::supports(M, H, I_rank, split, mode, dmr_mode);
 }
 
+// Opt-in MoE PDL pre2 hoist (`DS41_MOE_PRE2_PDL=0|1`, default 0):
+//   - W1W3 RedAsync: hoists Direct-MR credit/begin before pdl_wait() (zero CSR dependency)
+//   - W2 RedAsync: zero-spill SMEM+Reg pre2 (nl=0 -> smB, nl=1 -> wreg) strictly on WAIT_READY miss
+inline constexpr bool parse_moe_pre2_pdl(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_moe_pre2_pdl() noexcept {
+    static const bool on = parse_moe_pre2_pdl(std::getenv("DS41_MOE_PRE2_PDL"));
+    return on;
+}
+
 // The same overlap for 9..32 rows with the general tiles (DS41_DECODE_M32_FAST bit 8).
 // Modes 0 and 5 are the lock-free ones. The in-place ticket modes have no per-expert wait.
 // `pdl` is DS41_DECODE_PDL alone: the M <= 16 limit of decode_pdl_enabled() is not wanted here.
@@ -461,14 +472,15 @@ inline constexpr bool kLptTwoWaves = DMR_MODE == static_cast<int>(LptDirectMrMod
                                      DMR_MODE == static_cast<int>(LptDirectMrMode::MESH3_2WAVE);
 
 struct LptDirectMrSink {
-    ds41::comm::GpuDirectRingControl*       ring_ctrl = nullptr;
-    ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
-    ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr;
-    ds41::comm::GpuDirectRingOp             op        = ds41::comm::GpuDirectRingOp::NONE;
-    uint32_t                                flags     = 0u;
-    int                                     M         = 0;
-    int                                     w0_cols   = 0;
-    LptDirectMrMode                         mode      = LptDirectMrMode::NONE;
+    ds41::comm::GpuDirectRingControl*       ring_ctrl         = nullptr;
+    ds41::comm::GpuRingDevState*            ring_ds           = nullptr;
+    ds41::wormhole::WormholeSharedWaveSync* wave_sync         = nullptr;
+    ds41::comm::GpuDirectRingOp             op                = ds41::comm::GpuDirectRingOp::NONE;
+    uint32_t                                flags             = 0u;
+    int                                     M                 = 0;
+    int                                     w0_cols           = 0;
+    LptDirectMrMode                         mode              = LptDirectMrMode::NONE;
+    uint32_t                                defer_begin_to_w2 = 0u;
 };
 static_assert(std::is_standard_layout<LptDirectMrSink>::value,
               "LptDirectMrSink must be standard-layout");
@@ -1794,7 +1806,8 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     uint32_t* __restrict__ w2_fault_flag = nullptr,
     uint32_t* __restrict__ dmr_fault_cached = nullptr,
     uint32_t max_ready_spins = 200000000u,
-    bool* aborted_out = nullptr
+    bool* aborted_out = nullptr,
+    bool pre2_pdl = false
 ) {
     static_assert(K_DIM == 512 || K_DIM == 576 || (K_DIM == 768 && !W2_M32));
     constexpr int SFW = detail::kSfW<K_DIM>;
@@ -1869,6 +1882,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         // Fire cold DRAM W2 weight burst at cycle 0 BEFORE serialized scale/meta loads!
         uint4 wreg[BURST_ITERS];
         issue_nl(0, wreg);
+        bool pre2_nl1_loaded = false;
 
         if (m_off == 0 && tid < N_CTA) {
             if constexpr (K_BLKS == 24) {
@@ -1892,50 +1906,72 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
 
         if constexpr (WAIT_READY) {
             if (m_off == 0 && ready_ei != *last_ready_ei) {
-                if (tid == 0) {
-                    int wait_aborted = 0;
-                    uint32_t cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
-                    if (cur < static_cast<uint32_t>(K_BLKS)) {
-                        uint32_t backoff = 16u;
-                        uint32_t spins = 0u;
-                        while (cur < static_cast<uint32_t>(K_BLKS)) {
-                            ++spins;
-                            if ((spins & 1023u) == 0u) {
-                                if ((w2_fault_flag != nullptr && ld_acquire_gpu_u32(w2_fault_flag) != 0u) ||
-                                    (dmr_ctrl != nullptr && ds41::comm::ds41_ring_load_fault_device(dmr_ctrl) != 0u)) {
+                bool ready_done = false;
+                if (pre2_pdl && num_nl > 1) {
+                    if (tid == 0) {
+                        const uint32_t cur0 = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                        meta.sm_comb_cnt = (cur0 < static_cast<uint32_t>(K_BLKS)) ? 1 : 0;
+                    }
+                    __syncthreads();
+                    if (meta.sm_comb_cnt == 0) {
+                        *last_ready_ei = ready_ei;
+                        ready_done = true;
+                    } else {
+                        // Expert still finishing W1W3: commit nl=0 -> smB and issue nl=1 -> wreg
+                        // BEFORE spinning! (+0 regs, +0 SMEM, static W2 weights only.)
+                        store_nl(wreg);
+                        issue_nl(1, wreg);
+                        pre2_nl1_loaded = true;
+                        __syncthreads();
+                        if (tid == 0) meta.sm_comb_cnt = 0;
+                    }
+                }
+                if (!ready_done) {
+                    if (tid == 0) {
+                        int wait_aborted = 0;
+                        uint32_t cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                        if (cur < static_cast<uint32_t>(K_BLKS)) {
+                            uint32_t backoff = 16u;
+                            uint32_t spins = 0u;
+                            while (cur < static_cast<uint32_t>(K_BLKS)) {
+                                ++spins;
+                                if ((spins & 1023u) == 0u) {
+                                    if ((w2_fault_flag != nullptr && ld_acquire_gpu_u32(w2_fault_flag) != 0u) ||
+                                        (dmr_ctrl != nullptr && ds41::comm::ds41_ring_load_fault_device(dmr_ctrl) != 0u)) {
+                                        wait_aborted = 1;
+                                        break;
+                                    }
+                                }
+                                if (spins >= max_ready_spins) {
                                     wait_aborted = 1;
+                                    if (dmr_ctrl != nullptr) {
+                                        __threadfence_system();
+                                        atomicCAS_system(reinterpret_cast<unsigned int*>(&dmr_ctrl->fault),
+                                                         0u,
+                                                         static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
+                                    }
                                     break;
                                 }
-                            }
-                            if (spins >= max_ready_spins) {
-                                wait_aborted = 1;
-                                if (dmr_ctrl != nullptr) {
-                                    __threadfence_system();
-                                    atomicCAS_system(reinterpret_cast<unsigned int*>(&dmr_ctrl->fault),
-                                                     0u,
-                                                     static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
-                                }
-                                break;
-                            }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                            __nanosleep(backoff);
-                            if (backoff < 256u) backoff <<= 1;
+                                __nanosleep(backoff);
+                                if (backoff < 256u) backoff <<= 1;
 #endif
-                            cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                                cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                            }
+                        }
+                        if (wait_aborted != 0) {
+                            if (w2_fault_flag != nullptr) atomicOr(w2_fault_flag, 1u);
+                            if (dmr_fault_cached != nullptr) atomicOr(reinterpret_cast<unsigned int*>(dmr_fault_cached), 1u);
+                            meta.sm_comb_cnt = -1;
                         }
                     }
-                    if (wait_aborted != 0) {
-                        if (w2_fault_flag != nullptr) atomicOr(w2_fault_flag, 1u);
-                        if (dmr_fault_cached != nullptr) atomicOr(reinterpret_cast<unsigned int*>(dmr_fault_cached), 1u);
-                        meta.sm_comb_cnt = -1;
+                    __syncthreads();
+                    if (meta.sm_comb_cnt < 0) {
+                        if (aborted_out != nullptr) *aborted_out = true;
+                        return;
                     }
+                    *last_ready_ei = ready_ei;
                 }
-                __syncthreads();
-                if (meta.sm_comb_cnt < 0) {
-                    if (aborted_out != nullptr) *aborted_out = true;
-                    return;
-                }
-                *last_ready_ei = ready_ei;
             }
         }
 
@@ -1975,7 +2011,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             }
         }
 
-        store_nl(wreg);
+        if (!pre2_nl1_loaded) store_nl(wreg);
         __syncthreads();
 
         uint32_t sfa[M_SUB][SFW];
@@ -1994,7 +2030,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         #pragma unroll 1
         for (int nl = 0; nl < num_nl; ++nl) {
             const int n_tile = n_cta_base + nl * 32;
-            if (nl + 1 < num_nl) issue_nl(nl + 1, wreg);
+            if (nl + 1 < num_nl && !pre2_nl1_loaded) issue_nl(nl + 1, wreg);
 
             float d0[M_SUB], d1[M_SUB], d2[M_SUB], d3[M_SUB];
             #pragma unroll
@@ -2643,9 +2679,9 @@ __device__ __forceinline__ int build_redasync_lpt_order(
 
 // The split path obtains credit during W1W3. The next kernel sees the
 // completed status through stream ordering, without a device-side wait.
-template<int DMR_MODE, bool M32>
+template<int DMR_MODE, bool M32, int K_LAY>
 __device__ __forceinline__ void begin_lpt_direct_mr(
-    LptMetaSmemT<M32>& meta, uint32_t* lpt_state, int H, const LptDirectMrSink& dmr_sink
+    LptMetaSmemT<M32, K_LAY>& meta, uint32_t* lpt_state, int H, const LptDirectMrSink& dmr_sink
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     // Pass 17D-A/B: Elected first CTA verifies send credit (1-Wave) OR arms 2-Wave Wormhole slot
@@ -2848,7 +2884,11 @@ void rt_moe_decode_w1w3_lpt_kernel(
     __shared__ LptMetaSmemT<false>                meta;
 
     // Split launches pass the base of lpt_state as work_ctr (counter 0).
-    begin_lpt_direct_mr<DMR_MODE>(meta, work_ctr, K, dmr_sink);
+    // When defer_begin_to_w2 is set (e.g. an overlapped side-stream collective
+    // finishes before W2), keep W1W3 purely compute and arm Direct-MR in W2.
+    if (dmr_sink.defer_begin_to_w2 == 0u) {
+        begin_lpt_direct_mr<DMR_MODE>(meta, work_ctr, K, dmr_sink);
+    }
     build_tile_lpt_order<C1>(expert_offs, n_act, sm.sm_offs_init, meta.sm_lpt_ei);
 
     const int n_ntiles    = (N + 31) >> 5;
@@ -3056,6 +3096,11 @@ void rt_moe_decode_w2_lpt_kernel(
 
     __shared__ LptComputeUnionT<W1_FULL16, W2_M32, kLay<K_DIM>> sm;
     __shared__ LptMetaSmemT<W2_M32, kLay<K_DIM>> meta;
+    if constexpr (DMR_MODE != 0) {
+        if (sink.defer_begin_to_w2 != 0u) {
+            begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, H, sink);
+        }
+    }
     if constexpr (!INPLACE_TICKET) {
         build_tile_lpt_order<C1>(expert_offs, n_act, sm.sm_offs_init, meta.sm_lpt_ei);
     }
@@ -3064,7 +3109,26 @@ void rt_moe_decode_w2_lpt_kernel(
     uint32_t sidx = 0;
     uint64_t seq = 0;
     if constexpr (DMR_MODE != 0) {
-        if (lpt_state[5] == 1u) {
+        int dmr_status = 0;
+        if (sink.defer_begin_to_w2 != 0u) {
+            if (tid == 0) {
+                uint32_t st = ld_acquire_gpu_u32(lpt_state + 5);
+                uint32_t backoff = 16u;
+                while (st == 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                    __nanosleep(backoff);
+                    if (backoff < 256u) backoff <<= 1;
+#endif
+                    st = ld_acquire_gpu_u32(lpt_state + 5);
+                }
+                meta.sm_dmr_status = static_cast<int>(st);
+            }
+            __syncthreads();
+            dmr_status = meta.sm_dmr_status;
+        } else {
+            dmr_status = static_cast<int>(lpt_state[5]);
+        }
+        if (dmr_status == 1) {
             auto* ds = sink.ring_ds;
             if constexpr (DMR_MODE == 1) {
                 seq = ds->gpu_seq_counter + 1ull;
@@ -3189,7 +3253,8 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     int K, int N,
     const int32_t* __restrict__ d_num_active,
     uint32_t* __restrict__ lpt_state,
-    LptDirectMrSink dmr_sink = {}
+    LptDirectMrSink dmr_sink = {},
+    bool pre2_pdl = false
 ) {
     static_assert(DMR_MODE >= 0 && DMR_MODE <= 3);
     static_assert(GENERAL || !FAST_M8);
@@ -3198,12 +3263,17 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     const uint64_t ef = evict_first_pol();
     const uint64_t el = evict_last_pol();
 
-    pdl_wait<true>();
-
     __shared__ LptComputeUnionT<false, false> sm;
     __shared__ LptMetaSmemT<false>            meta;
 
-    begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, K, dmr_sink);
+    if (pre2_pdl) {
+        // Zero dependency on upstream router/CSR: overlaps credit poll / 2-wave arm with router tail.
+        begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, K, dmr_sink);
+        pdl_wait<true>();
+    } else {
+        pdl_wait<true>();
+        begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, K, dmr_sink);
+    }
 
     const int raw_n_act = *d_num_active;
     const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, kLptRedAsyncExperts<GENERAL>);
@@ -3291,7 +3361,8 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     uint32_t* __restrict__ lpt_state,
     int H,
     LptDirectMrSink sink,
-    uint32_t max_wait_spins = 200000000u
+    uint32_t max_wait_spins = 200000000u,
+    bool pre2_pdl = false
 ) {
     static_assert(DMR_MODE >= 0 && DMR_MODE <= 3);
     static_assert(GENERAL || !W2_M32);
@@ -3428,7 +3499,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
             tx, sink.M, kLptTwoWaves<DMR_MODE> ? sink.w0_cols : 0, tile.wave,
             kLptTwoWaves<DMR_MODE> ? static_cast<uint32_t>(sink.M * tile.wave_tiles) : 0u,
             sink.ring_ctrl, kLptTwoWaves<DMR_MODE> ? sink.wave_sync : nullptr, sidx, seq,
-            ready_cnt, ei, &last_ready_ei, w2_fault_flag, dmr_fc_ptr, max_wait_spins, &cta_faulted);
+            ready_cnt, ei, &last_ready_ei, w2_fault_flag, dmr_fc_ptr, max_wait_spins, &cta_faulted, pre2_pdl);
         __syncthreads();
     }
 
@@ -4465,13 +4536,14 @@ inline bool launch_decode_moe_lpt_ordered(
                 w1_cfg.attrs = w1_attrs;
                 w1_cfg.numAttrs = 2u;
 
+                const bool pre2_pdl = env_moe_pre2_pdl();
                 auto launch_w1 = [&](auto fm8_tag) {
                     constexpr bool FM8 = decltype(fm8_tag)::value;
                     return cudaLaunchKernelEx(
                         &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, RaGeneral, FM8>,
                         d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                         d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
-                        d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+                        d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink, pre2_pdl);
                 };
                 const cudaError_t w1_err = [&] {
                     if constexpr (RaGeneral) {
@@ -4540,7 +4612,7 @@ inline bool launch_decode_moe_lpt_ordered(
                         d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
                         d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
                         d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, w2_sink,
-                        200000000u);
+                        200000000u, pre2_pdl);
                 };
                 const cudaError_t w2_err = [&] {
                     if constexpr (RaGeneral) {

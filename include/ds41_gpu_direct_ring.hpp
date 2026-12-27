@@ -72,7 +72,12 @@ namespace ds41::comm {
 //      FP8 SP collectives) inside the SAME CUDA Graph!
 // ============================================================================
 
-inline constexpr uint32_t kGpuDirectRingSlots          = 3u;
+#ifndef DS41_GPU_DIRECT_RING_SLOTS
+#define DS41_GPU_DIRECT_RING_SLOTS 5u
+#endif
+inline constexpr uint32_t kGpuDirectRingSlots          = static_cast<uint32_t>(DS41_GPU_DIRECT_RING_SLOTS);
+static_assert(kGpuDirectRingSlots >= 3u && kGpuDirectRingSlots <= 8u,
+              "DS41_GPU_DIRECT_RING_SLOTS must be in [3, 8]");
 inline constexpr uint32_t kGpuDirectRingWorldSize      = 4u;
 inline constexpr uint32_t kGpuDirectRingPeers          = 3u;
 inline constexpr size_t   kGpuDirectRingCacheLine      = 128u;
@@ -435,6 +440,25 @@ inline constexpr uint32_t kRingStatusTransportFailed = 3u;
 inline constexpr uint32_t kRingStatusShutdown        = 4u;
 inline constexpr uint32_t kRingStatusTimeout         = 5u;
 
+// For logs. Some GPU kernels (the timeout of a few waits, the CDFP16 bounds and header checks) still OR their code into
+// the fault word, so two codes can mix: 2|5, 3|5 and 3|4 give 7, and 2|4 gives 6. A mix can also look like a single
+// code: 1|2, 1|3 and 2|3 give 3, and 1|5 and 4|5 give 5.
+inline constexpr const char* ring_status_name(uint32_t code) noexcept {
+    switch (code) {
+        case kRingStatusOk:              return "none";
+        case kRingStatusInvalidOp:       return "invalid op";
+        case kRingStatusInvalidBounds:   return "invalid bounds";
+        case kRingStatusTransportFailed: return "transport failed";
+        case kRingStatusShutdown:        return "shutdown";
+        case kRingStatusTimeout:         return "timeout";
+        case kRingStatusShutdown | kRingStatusInvalidBounds:
+            return "mixed: shutdown and invalid bounds";
+        case kRingStatusTimeout | kRingStatusTransportFailed:
+            return "mixed: timeout and transport failed, or another pair";
+        default:                         return "unknown";
+    }
+}
+
 // ============================================================================
 // Pass 6A/6B P0-1: Cluster-Wide Collective & Ring Capability Agreement
 //   Exchanged over TCP AFTER GpuDirectRingProxy initialization and BEFORE
@@ -749,8 +773,8 @@ DS41_RING_HD inline constexpr bool ring_seq_gt(uint64_t a, uint64_t b) noexcept 
     return static_cast<int64_t>(a - b) > 0;
 }
 
-// Wraparound-safe 3-slot mapping relative to `initial_seq`:
-// produces strict 0, 1, 2, 0, 1, 2, ... cadence even across UINT64_MAX -> 0 -> 1!
+// Wraparound-safe N-slot mapping relative to `initial_seq`:
+// produces strict 0, 1, ..., N-1, 0, ... cadence even across UINT64_MAX -> 0 -> 1!
 DS41_RING_HD inline constexpr uint32_t ring_slot_index(uint64_t seq, uint64_t initial_seq = 0ull) noexcept {
     return static_cast<uint32_t>(((seq - initial_seq) - 1ull) % static_cast<uint64_t>(kGpuDirectRingSlots));
 }
@@ -1765,7 +1789,7 @@ struct GpuDirectRingProxyConfig {
     int      rank               = 0;
     int      world_size         = static_cast<int>(kGpuDirectRingWorldSize);
     int      pin_cpu            = -1; // < 0 => check DS41_RING_PIN_CPU / DS41_PIN_CPU (GB10 X925: 5..9, 15..19)
-    int      sched_fifo_prio    = 50; // Comm proxy prio on Linux (ignores EPERM)
+    int      sched_fifo_prio    = 50; // Comm proxy prio on Linux (DS41_RING_RT_PRIO overrides; ignores EPERM)
     uint64_t idle_spin_ns       = kGpuDirectRingEngineIdleSpinNs;
     uint64_t rsag_helper_spin_ns = kGpuDirectRingRsagHelperSpinNs;
     uint32_t idle_sleep_us      = kGpuDirectRingIdleSleepUs;
@@ -1948,9 +1972,9 @@ private:
     size_t                   slab_bytes_ = 0;
 
     // Direct-MR send CQE credit tracking (owned exclusively by proxy worker thread)
-    uint32_t                 slot_pending_sends_[kGpuDirectRingSlots]{0u, 0u, 0u};
-    uint64_t                 slot_pending_seq_[kGpuDirectRingSlots]{0ull, 0ull, 0ull};
-    bool                     slot_posting_complete_[kGpuDirectRingSlots]{true, true, true};
+    uint32_t                 slot_pending_sends_[kGpuDirectRingSlots]{};
+    uint64_t                 slot_pending_seq_[kGpuDirectRingSlots]{};
+    bool                     slot_posting_complete_[kGpuDirectRingSlots]{};
     uint32_t                 peer_rail_pending_[kGpuDirectRingPeers][2]{{0u, 0u}, {0u, 0u}, {0u, 0u}};
     uint32_t                 total_pending_sends_ = 0u;
     // Pass 15 P1-1: Inter-op pairwise Phase 2 RX tracking (owned exclusively by proxy worker thread)
@@ -3683,7 +3707,10 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
         // One vote therefore represents both tests, with fault taking priority.
         const unsigned pending = __ballot_sync(0xFFFFFFFFu, !my_ready || my_fault);
         if (pending & (1u << 7)) return false;
-        if (!pending) return true;
+        if (!pending) {
+            __syncwarp(0xFFFFFFFFu);
+            return true;
+        }
         if (pf_cursor < pf_total_lines) {
             if (lane >= 8u) {
                 const uint64_t pl = static_cast<uint64_t>(lane - 8u);
@@ -4686,6 +4713,7 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                 if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
+            __syncwarp(0xFFFFFFFFu);
             if (threadIdx.x == 0 && ok) {
                 const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
                 const uint8_t* tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32)
@@ -5359,6 +5387,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                 if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
+            __syncwarp(0xFFFFFFFFu);
             if (threadIdx.x == 0 && ok) {
                 const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
                 const uint8_t* tx_p  = ds ? ds->tx_buf[sidx]    : slot->dev_tx_buf;
@@ -5934,6 +5963,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                 if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
+            __syncwarp(0xFFFFFFFFu);
             if (threadIdx.x == 0 && ok) {
                 const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
                 const uint8_t* tx_p  = ds ? ds->tx_buf[sidx]    : slot->dev_tx_buf;
@@ -6274,7 +6304,8 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
 
     const size_t default_cap = ((kRingSlotTxBytes / kGpuDirectRingWorldSize) < kRingSlotRxBytes)
         ? (kRingSlotTxBytes / kGpuDirectRingWorldSize) : kRingSlotRxBytes;
-    const size_t chunk_cap = (max_chunk_bytes > 0u) ? max_chunk_bytes : default_cap;
+    // A larger chunk would write behind the slot. The engine never asks for one.
+    const size_t chunk_cap = (max_chunk_bytes > 0u && max_chunk_bytes < default_cap) ? max_chunk_bytes : default_cap;
     if (chunk_cap == 0u) return cudaErrorInvalidValue;
 
     const size_t in_stride  = (in_rank_stride > 0u) ? in_rank_stride : quarter_bytes;

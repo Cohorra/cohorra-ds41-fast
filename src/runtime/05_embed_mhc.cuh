@@ -1806,7 +1806,7 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
     const float w2 = pre_mix[m * 4 + 2];
     const float w3 = pre_mix[m * 4 + 3];
 
-    __shared__ __nv_bfloat16 sm_x[kHiddenSize];
+    alignas(16) __shared__ __nv_bfloat16 sm_x[kHiddenSize];
     __shared__ double sm_w[8];
     __shared__ float sm_inv_rms;
 

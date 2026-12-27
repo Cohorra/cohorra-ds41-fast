@@ -52,7 +52,11 @@
                 const int local_beg = Shape::group_begin(rank, grp);
                 dev_mhc_reduce_and_store_group_warp0<Shape>(
                     stage_splits, dst, M, n8_id, grp, local_beg, grp_cnt, lane);
-                __threadfence_system();
+                if constexpr (AR_FENCE1) {
+                    __threadfence();
+                } else {
+                    __threadfence_system();
+                }
             }
         }
         __syncwarp();

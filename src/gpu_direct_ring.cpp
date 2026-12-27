@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #if defined(__has_include)
 #if __has_include(<cuda.h>)
 #include <cuda.h>
@@ -61,6 +62,15 @@ inline bool safe_add_size(size_t a, size_t b, size_t& out) noexcept {
     return true;
 }
 
+inline int parse_ring_rt_prio_env(int fallback) noexcept {
+    const char* env = std::getenv("DS41_RING_RT_PRIO");
+    if (!env || env[0] == '\0') return fallback;
+    char* end = nullptr;
+    long val = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || val < 0 || val > 99) return fallback;
+    return static_cast<int>(val);
+}
+
 inline bool pin_proxy_thread(int core_id, int sched_fifo_prio) noexcept {
     if (core_id < 0) return false;
 #if defined(__linux__)
@@ -71,9 +81,12 @@ inline bool pin_proxy_thread(int core_id, int sched_fifo_prio) noexcept {
     if (::sched_setaffinity(0, sizeof(set), &set) != 0) {
         return false;
     }
-    if (sched_fifo_prio > 0) {
+    (void)ds41::gb10::apply_thread_uclamp_min();
+    ds41::gb10::apply_thread_timerslack_1ns();
+    const int eff_prio = parse_ring_rt_prio_env(sched_fifo_prio);
+    if (eff_prio > 0) {
         struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
+        sp.sched_priority = eff_prio;
         (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
     }
     return true;
@@ -149,11 +162,12 @@ inline uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) noexcept {
 }
 
 inline uint64_t encode_direct_wr_id(uint32_t slot_idx, uint64_t seq) noexcept {
-    return (static_cast<uint64_t>(slot_idx & 0x3u) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
+    static_assert(kGpuDirectRingSlots <= 16u, "WR ID carries 4-bit slot index in bits [60..63]");
+    return (static_cast<uint64_t>(slot_idx & 0xFu) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
 }
 
 inline uint32_t decode_direct_wr_slot(uint64_t wr_id) noexcept {
-    return static_cast<uint32_t>((wr_id >> 60) & 0x3ull);
+    return static_cast<uint32_t>((wr_id >> 60) & 0xFull);
 }
 
 } // namespace
@@ -445,14 +459,25 @@ bool GpuDirectRingAllocator::allocate_raw(
     (void)allow_cuda_mapped;
 #endif
 
-    // 3. Fallback 2: 4096-byte aligned posix_memalign (host-only / macOS / CI)
+    // 3. Fallback 2: posix_memalign (2 MiB + MADV_HUGEPAGE when >= 2 MiB, else 4096-byte aligned)
     if (allow_posix) {
         void* ptr = nullptr;
-        if (::posix_memalign(&ptr, kGpuDirectRingPageAlign, page_bytes) == 0 && ptr != nullptr) {
+        size_t alloc_align = kGpuDirectRingPageAlign;
+        size_t alloc_bytes = page_bytes;
+        if (alloc_bytes >= (2u << 20)) {
+            alloc_align = 2u << 20;
+            alloc_bytes = align_up(alloc_bytes, alloc_align);
+        }
+        if (::posix_memalign(&ptr, alloc_align, alloc_bytes) == 0 && ptr != nullptr) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            if (alloc_bytes >= (2u << 20)) {
+                (void)::madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+            }
+#endif
             out.host_ptr      = ptr;
             out.dev_ptr       = ptr;
             out.total_bytes   = bytes;
-            out.aligned_bytes = page_bytes;
+            out.aligned_bytes = alloc_bytes;
             out.vmm_handle    = 0ull;
             out.backend       = RingAllocBackend::POSIX_MEMALIGN;
             return true;
@@ -961,6 +986,10 @@ class GpuDirectRingProxy::RsagPool {
     }
 
     void run(size_t i) noexcept {
+#if defined(__linux__)
+        (void)ds41::gb10::apply_thread_uclamp_min();
+        ds41::gb10::apply_thread_timerslack_1ns();
+#endif
         using Clock = std::chrono::steady_clock;
         const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
         const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
@@ -1120,7 +1149,11 @@ inline void GpuDirectRingProxy::reduce_rsag(const float* const src[4], uint16_t*
     rsag_parallel_jobs_.store(rsag_pool_->reduce(src, dst, count), std::memory_order_relaxed);
 }
 
-GpuDirectRingProxy::GpuDirectRingProxy() = default;
+GpuDirectRingProxy::GpuDirectRingProxy() {
+    for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
+        slot_posting_complete_[s] = true;
+    }
+}
 
 GpuDirectRingProxy::~GpuDirectRingProxy() {
     stop();

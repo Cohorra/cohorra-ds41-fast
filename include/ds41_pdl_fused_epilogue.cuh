@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #ifdef __CUDACC__
@@ -141,6 +142,68 @@ struct alignas(128) PdlEpilogueScratch {
 static_assert(alignof(PdlEpilogueScratch) == 128u, "PdlEpilogueScratch must be 128B aligned");
 static_assert(kFusedEpilogueMctaMaxM <= kPdlEpilogueScratchRows, "mcta cutoff must fit in PdlEpilogueScratch");
 static_assert(kFusedEpilogueMctaMaxM <= kFusedEpilogueMaxM, "mcta cutoff must be a fused epilogue size");
+
+// Opt-in decode stall mitigation switch (`DS41_A3_INT_FP64`, default OFF = 0): pure integer IEEE-754 binary32->binary64
+// bit conversion inside mhc_process_pair (eliminates 40 F2F.F64.F32 instructions/thread
+// on GB10's 1:64 FP64 pipe with 0-ULP bit-exact parity across all 2^32 FP32 patterns).
+inline constexpr bool parse_a3_int_fp64(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool env_a3_int_fp64() noexcept {
+    static const bool on = parse_a3_int_fp64(std::getenv("DS41_A3_INT_FP64"));
+    return on;
+}
+
+#if defined(__CUDACC__)
+#define DS41_PDL_FP64_HD __host__ __device__ __forceinline__
+#else
+#define DS41_PDL_FP64_HD inline
+#endif
+
+// Exact zero-ULP IEEE-754 binary32 -> binary64 bit conversion using pure integer ALU.
+// Handles normals, +/-0.0, all subnormals (mant in [1, 0x7FFFFF]), +/-Inf, and qNaN/sNaN.
+DS41_PDL_FP64_HD uint64_t f32_bits_to_f64_bits_int(uint32_t u) noexcept {
+    const uint64_t sign  = static_cast<uint64_t>(u & 0x80000000u) << 32;
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    const uint32_t exp   = abs_u >> 23;
+    // Fast path: all normal floats (exp in [1, 254]) -> pure shift + bias add (+896 = 1023 - 127).
+    if ((exp - 1u) < 254u) {
+        return sign | ((static_cast<uint64_t>(abs_u) << 29) + (896ULL << 52));
+    }
+    const uint32_t mant = abs_u & 0x007FFFFFu;
+    if (exp == 0u) {
+        if (mant == 0u) return sign; // +/-0.0 bit-exact
+#if defined(__CUDA_ARCH__)
+        const uint32_t lz = static_cast<uint32_t>(__clz(static_cast<int>(mant)));
+#else
+        const uint32_t lz = static_cast<uint32_t>(__builtin_clz(mant));
+#endif
+        // mant != 0 => lz in [9, 31], leading 1 at bit k = 31 - lz, value = (1.frac) * 2^(k - 149).
+        const uint64_t exp64  = static_cast<uint64_t>(905u - lz);
+        const uint64_t mant64 = (static_cast<uint64_t>(mant) << (21u + lz)) & 0x000FFFFFFFFFFFFFULL;
+        return sign | (exp64 << 52) | mant64;
+    }
+    if (mant == 0u) {
+        return sign | 0x7FF0000000000000ULL; // +/-Inf
+    }
+    // NaN: quieten sNaN and preserve sign + binary32 payload bits.
+    return sign | 0x7FF8000000000000ULL | (static_cast<uint64_t>(mant) << 29);
+}
+
+DS41_PDL_FP64_HD double f32_to_f64_int(float x) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __longlong_as_double(static_cast<long long>(f32_bits_to_f64_bits_int(__float_as_uint(x))));
+#else
+    uint32_t u = 0u;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint64_t d_bits = f32_bits_to_f64_bits_int(u);
+    double d = 0.0;
+    std::memcpy(&d, &d_bits, sizeof(d));
+    return d;
+#endif
+}
+
+#undef DS41_PDL_FP64_HD
 
 #ifdef __CUDACC__
 
@@ -574,6 +637,7 @@ __device__ __forceinline__ size_t wormhole_wave_major_f32_off(int M, int m, int 
 }
 
 // Exact pair step matching `rt_mhc_post_update_rsqrt_premix_kernel` bit-for-bit.
+template <bool USE_INT_FP64 = false>
 __device__ __forceinline__ void mhc_process_pair(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     float2 sub_p,
@@ -618,17 +682,25 @@ __device__ __forceinline__ void mhc_process_pair(
 
     // BF16*BF16 has <=16 significand bits -> FP32 square is 100% 0-ULP exact vs FP64 dmul,
     // eliminating 40 FP64 multiplies/thread on Blackwell GB10's 1:64 FP64 pipe!
-    d_sq_h4 += static_cast<double>(f0.x * f0.x) + static_cast<double>(f0.y * f0.y);
-    d_sq_h4 += static_cast<double>(f1.x * f1.x) + static_cast<double>(f1.y * f1.y);
-    d_sq_h4 += static_cast<double>(f2.x * f2.x) + static_cast<double>(f2.y * f2.y);
-    d_sq_h4 += static_cast<double>(f3.x * f3.x) + static_cast<double>(f3.y * f3.y);
+    // When USE_INT_FP64=true (DS41_A3_INT_FP64=1), also converts FP32->FP64 via exact integer bit ALU.
+    auto to_f64 = [](float v) -> double {
+        if constexpr (USE_INT_FP64) {
+            return f32_to_f64_int(v);
+        } else {
+            return static_cast<double>(v);
+        }
+    };
+    d_sq_h4 += to_f64(f0.x * f0.x) + to_f64(f0.y * f0.y);
+    d_sq_h4 += to_f64(f1.x * f1.x) + to_f64(f1.y * f1.y);
+    d_sq_h4 += to_f64(f2.x * f2.x) + to_f64(f2.y * f2.y);
+    d_sq_h4 += to_f64(f3.x * f3.x) + to_f64(f3.y * f3.y);
 
     const __nv_bfloat162 bx = __floats2bfloat162_rn(
         pm0 * f0.x + pm1 * f1.x + pm2 * f2.x + pm3 * f3.x,
         pm0 * f0.y + pm1 * f1.y + pm2 * f2.y + pm3 * f3.y);
     rx_out = *reinterpret_cast<const uint32_t*>(&bx);
     const float2 bxf = __bfloat1622float2(bx);
-    d_sq_x += static_cast<double>(bxf.x * bxf.x) + static_cast<double>(bxf.y * bxf.y);
+    d_sq_x += to_f64(bxf.x * bxf.x) + to_f64(bxf.y * bxf.y);
 }
 
 // Canonical 20-warp FP64 sum matching the exact 8-warp reduction order of `H == 5120`:
@@ -762,7 +834,7 @@ __device__ __forceinline__ void rmsnorm_and_mxfp8_quant_vec8(
 //    Block: dim3(256)    (8 warps, register-resident `ox0..ox2`, ~228 B SMEM!)
 //    Works for ANY `(H & 31) == 0 && H <= 6144` and ANY `M >= 1` (`USE_PDL=false` for M>=17).
 // ============================================================================
-template <bool USE_PDL, bool WORMHOLE_WAVE_MAJOR = false, int W = 4>
+template <bool USE_PDL, bool WORMHOLE_WAVE_MAJOR = false, int W = 4, bool USE_INT_FP64 = false>
 __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilogue_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -850,19 +922,19 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
                 r0, r1, r2, r3, f32_off, sub0, sub1, sub2, sub3);
 
             uint4 o0, o1, o2, o3, ox;
-            detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.x, v1.x, v2.x, v3.x, sub0,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.y, v1.y, v2.y, v3.y, sub1,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.y, v1.y, v2.y, v3.y, sub1,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.z, v1.z, v2.z, v3.z, sub2,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.z, v1.z, v2.z, v3.z, sub2,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.w, v1.w, v2.w, v3.w, sub3,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.w, v1.w, v2.w, v3.w, sub3,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
@@ -930,7 +1002,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
 //      - Exact canonical 20-warp FP64 reduction -> 0-ULP bit-exact across ALL
 //        `CTAS_PER_ROW in {5, 10, 20}` and strictly batch-invariant across M!
 // ============================================================================
-template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_WAVE_MAJOR = false, int W = 4>
+template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_WAVE_MAJOR = false, int W = 4, bool USE_INT_FP64 = false>
 __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1011,19 +1083,19 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     double d_sq_h4 = 0.0;
     double d_sq_x  = 0.0;
     uint4 o0, o1, o2, o3, ox;
-    detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.x, v1.x, v2.x, v3.x, sub0,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.y, v1.y, v2.y, v3.y, sub1,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.y, v1.y, v2.y, v3.y, sub1,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.z, v1.z, v2.z, v3.z, sub2,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.z, v1.z, v2.z, v3.z, sub2,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.w, v1.w, v2.w, v3.w, sub3,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.w, v1.w, v2.w, v3.w, sub3,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
@@ -1096,7 +1168,7 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
 // 3. Fused Ring BF16-AG Unpack (`RS_F32_AG_BF16_2ROUND`) + mHC Post-Update +
 //    rsqrt + Next Pre-Mix + RMSNorm + Block-32 MXFP8 Quant (Zero Workspace!)
 // ============================================================================
-template <bool USE_PDL, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4>
+template <bool USE_PDL, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4, bool USE_INT_FP64 = false>
 __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1198,19 +1270,19 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
             }
 
             uint4 o0, o1, o2, o3, ox;
-            detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.x, v1.x, v2.x, v3.x, sub0,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.y, v1.y, v2.y, v3.y, sub1,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.y, v1.y, v2.y, v3.y, sub1,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.z, v1.z, v2.z, v3.z, sub2,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.z, v1.z, v2.z, v3.z, sub2,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.w, v1.w, v2.w, v3.w, sub3,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.w, v1.w, v2.w, v3.w, sub3,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
@@ -1263,7 +1335,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
 // 4. Blackwell sm_121a 1-Iter/Warp Multi-CTA Cooperative Fused Ring BF16-AG
 //    Unpack + mHC Post-Update + rsqrt + Pre-Mix + RMSNorm + MXFP8 (`H==5120`)
 // ============================================================================
-template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4>
+template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4, bool USE_INT_FP64 = false>
 __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1358,19 +1430,19 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     double d_sq_h4 = 0.0;
     double d_sq_x  = 0.0;
     uint4 o0, o1, o2, o3, ox;
-    detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.x, v1.x, v2.x, v3.x, sub0,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.y, v1.y, v2.y, v3.y, sub1,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.y, v1.y, v2.y, v3.y, sub1,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.z, v1.z, v2.z, v3.z, sub2,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.z, v1.z, v2.z, v3.z, sub2,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
-    detail::mhc_process_pair(v0.w, v1.w, v2.w, v3.w, sub3,
+    detail::mhc_process_pair<USE_INT_FP64>(v0.w, v1.w, v2.w, v3.w, sub3,
         c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
         p0, p1, p2, p3, pm0, pm1, pm2, pm3,
         o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
@@ -1442,7 +1514,7 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
 //    Warp 0 polls NIC `peer_rx_flag` while Warps 1..7 prefetch `h4_in` + `next_norm_w`
 //    into L2, then all 256 threads immediately execute fused reduce4 + mHC epilogue!
 // ============================================================================
-template <bool USE_PDL, bool WORMHOLE_WAVES = false, int W = 4>
+template <bool USE_PDL, bool WORMHOLE_WAVES = false, int W = 4, bool USE_INT_FP64 = false>
 __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel(
     ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1550,6 +1622,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 if (tid == 0) done_ok = ds41::comm::ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
+            __syncwarp(0xFFFFFFFFu);
             if (tid == 0 && ok) {
                 const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
                 const uint8_t* tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32)
@@ -1613,19 +1686,19 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 sub0, sub1, sub2, sub3);
 
             uint4 o0, o1, o2, o3, ox;
-            detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.x, v1.x, v2.x, v3.x, sub0,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.y, v1.y, v2.y, v3.y, sub1,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.y, v1.y, v2.y, v3.y, sub1,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.z, v1.z, v2.z, v3.z, sub2,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.z, v1.z, v2.z, v3.z, sub2,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
-            detail::mhc_process_pair(v0.w, v1.w, v2.w, v3.w, sub3,
+            detail::mhc_process_pair<USE_INT_FP64>(v0.w, v1.w, v2.w, v3.w, sub3,
                 c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33,
                 p0, p1, p2, p3, pm0, pm1, pm2, pm3,
                 o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
@@ -1673,7 +1746,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
 // ============================================================================
 // Host Dispatch Wrappers (enforce PDL ONLY for M <= 16, compiled OUT for M >= 17!)
 // ============================================================================
-template <bool USE_PDL, bool WORMHOLE_WAVE_MAJOR = false, int W = 4>
+template <bool USE_PDL, bool WORMHOLE_WAVE_MAJOR = false, int W = 4, bool USE_INT_FP64 = false>
 inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue_impl(
     const ds41::comm::GpuDirectRingControl* ctrl,
     const ds41::comm::GpuRingDevState* ds,
@@ -1700,19 +1773,19 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue_impl(
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
-                ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_WAVE_MAJOR, W>,
+                ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_WAVE_MAJOR, W, USE_INT_FP64>,
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
                 h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
         }
         return launch_pdl_kernel<USE_PDL>(
             dim3(5u, static_cast<unsigned int>(M)), dim3(128u), 0u, stream,
-            ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_WAVE_MAJOR, W>,
+            ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_WAVE_MAJOR, W, USE_INT_FP64>,
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
             h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
     }
     return launch_pdl_kernel<USE_PDL>(
         dim3(static_cast<unsigned int>(M)), dim3(256u), 0u, stream,
-        ds41_ring_reduce4_f32_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_WAVE_MAJOR, W>,
+        ds41_ring_reduce4_f32_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_WAVE_MAJOR, W, USE_INT_FP64>,
         ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
         h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps);
 }
@@ -1742,36 +1815,39 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
     int world = 4
 ) {
     if (world != 4 && world != 3) return cudaErrorInvalidValue;
-    if (wormhole_wave_major && world == 3) {
-        // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
-        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true, 3>(
+    const bool use_int_fp64 = env_a3_int_fp64();
+    auto dispatch_int = [&](auto pdl_tag, auto wh_tag, auto w_tag) -> cudaError_t {
+        constexpr bool P = decltype(pdl_tag)::value;
+        constexpr bool WH = decltype(wh_tag)::value;
+        constexpr int W = decltype(w_tag)::value;
+        if (use_int_fp64) {
+            return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<P, WH, W, true>(
+                ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        }
+        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<P, WH, W, false>(
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
             h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+    };
+    if (wormhole_wave_major && world == 3) {
+        // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
+        return dispatch_int(std::false_type{}, std::true_type{}, std::integral_constant<int, 3>{});
     }
     if (wormhole_wave_major) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
-            return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, true>(
-                ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::true_type{}, std::integral_constant<int, 4>{});
         }
-        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true>(
-            ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::true_type{}, std::integral_constant<int, 4>{});
     }
     return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
-        constexpr int W = decltype(w)::value;
         if (allow_pdl && pdl_enabled_for_m(M)) {
-            return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, false, W>(
-                ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::false_type{}, w);
         }
-        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, false, W>(
-            ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::false_type{}, w);
     });
 }
 
-template <bool USE_PDL, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4>
+template <bool USE_PDL, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false, bool STRIPE_TAIL = false, int W = 4, bool USE_INT_FP64 = false>
 inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl(
     const ds41::comm::GpuDirectRingControl* ctrl,
     const ds41::comm::GpuRingDevState* ds,
@@ -1797,19 +1873,19 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl(
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
-                ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
+                ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W, USE_INT_FP64>,
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
                 h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
         }
         return launch_pdl_kernel<USE_PDL>(
             dim3(5u, static_cast<unsigned int>(M)), dim3(128u), 0u, stream,
-            ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
+            ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W, USE_INT_FP64>,
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
             h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
     }
     return launch_pdl_kernel<USE_PDL>(
         dim3(static_cast<unsigned int>(M)), dim3(256u), 0u, stream,
-        ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
+        ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W, USE_INT_FP64>,
         ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
         h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps);
 }
@@ -1841,47 +1917,46 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
     bool pre_start = false     // with wormhole_subq: PDL above kPdlMaxM too (DS41_ROUTER_SHARED_M32_PDL bit 4)
 ) {
     if (world != 4 && (world != 3 || wormhole_subq || wormhole_2wave || stripe_tail)) return cudaErrorInvalidValue;
+    const bool use_int_fp64 = env_a3_int_fp64();
+    auto dispatch_int = [&](auto pdl_tag, auto sq_tag, auto w2_tag, auto st_tag, auto w_tag) -> cudaError_t {
+        constexpr bool P = decltype(pdl_tag)::value;
+        constexpr bool SQ = decltype(sq_tag)::value;
+        constexpr bool W2 = decltype(w2_tag)::value;
+        constexpr bool ST = decltype(st_tag)::value;
+        constexpr int W = decltype(w_tag)::value;
+        if (use_int_fp64) {
+            return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<P, SQ, W2, ST, W, true>(
+                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        }
+        return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<P, SQ, W2, ST, W, false>(
+            ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+    };
     if (wormhole_2wave && stripe_tail) {
         if (M > kFusedEpilogueMctaMaxM) return cudaErrorInvalidValue;
         if (allow_pdl && pdl_enabled_for_m(M)) {
-            return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, true, true>(
-                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::false_type{}, std::true_type{}, std::true_type{}, std::integral_constant<int, 4>{});
         }
-        return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, true, true>(
-            ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::false_type{}, std::true_type{}, std::true_type{}, std::integral_constant<int, 4>{});
     }
     if (wormhole_2wave) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
-            return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, true>(
-                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{}, std::integral_constant<int, 4>{});
         }
-        return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, true>(
-            ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{}, std::integral_constant<int, 4>{});
     }
     if (wormhole_subq) {
         if (pre_start || (allow_pdl && pdl_enabled_for_m(M))) {
-            return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, true, false>(
-                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{}, std::integral_constant<int, 4>{});
         }
-        return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, true, false>(
-            ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::true_type{}, std::false_type{}, std::false_type{}, std::integral_constant<int, 4>{});
     }
     return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
-        constexpr int W = decltype(w)::value;
         if (allow_pdl && pdl_enabled_for_m(M)) {
-            return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, false, false, W>(
-                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            return dispatch_int(std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{}, w);
         }
-        return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, false, false, W>(
-            ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+        return dispatch_int(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}, w);
     });
 }
 
