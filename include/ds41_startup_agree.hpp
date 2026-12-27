@@ -106,7 +106,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // and the staged window seed gathers up to 64 rows.
 // 21: the attention AllReduce has its own RSAG threshold (DS41_DECODE_RSAG_MIN_BYTES_ATTN), and three ranks use two
 // rounds there from 16 rows. An older rank would wait for a different transfer.
-inline constexpr uint64_t kStartupProtocolRev = 21ULL;
+// 22: while a request runs, the KV memory pressure probe uses the RDMA control channel and two ring votes. An older rank
+// would wait on TCP.
+inline constexpr uint64_t kStartupProtocolRev = 22ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -472,7 +474,8 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             field_diff = true;
         }
         if (rr.pack_digest_u64 != r0.pack_digest_u64) {
-            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "pack_digest_u64", r0.pack_digest_u64, rr.pack_digest_u64));
+            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "pack_digest_u64", r0.pack_digest_u64, rr.pack_digest_u64) +
+                                           " (the rank packs hold different weights or were packed with different options: copy them again from one packer run)");
             field_diff = true;
         }
         if (rr.glp_digest_u64 != r0.glp_digest_u64) {
@@ -483,7 +486,7 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             detail::append_err(
                 report,
                 detail::fmt_u64_hex_mismatch(r, "binary_digest_u64", r0.binary_digest_u64, rr.binary_digest_u64) +
-                    " (check engine build/env parity and per-rank DS41_PREFILL_CHUNK MemAvailable clamp)");
+                    " (check engine build/env parity)");
             field_diff = true;
         }
         if (rr.engram_digest_u64 != r0.engram_digest_u64) {
