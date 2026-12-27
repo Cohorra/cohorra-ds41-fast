@@ -2652,6 +2652,9 @@ struct EngineDriver {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+type VlSubmitResult = (Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer);
+type LogprobEntry = (i32, f32, Vec<(i32, f32)>);
+
 impl EngineDriver {
     #[allow(dead_code)]
     fn new(engine: Arc<ffi::LoadedEngine>) -> Self {
@@ -2754,7 +2757,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         grammar: Option<Arc<json_schema::SchemaMask>>,
-    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), i32> {
+    ) -> Result<VlSubmitResult, i32> {
         self.submit_vl_with_prefix_opts(params, prompt_ids, images, ffi::Ds41SubmitOpts::default(), grammar)
     }
 
@@ -2765,7 +2768,7 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
-    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), i32> {
+    ) -> Result<VlSubmitResult, i32> {
         let mut encode = |input| self.encode_image(input, None);
         let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
         let cache = vision_cache::global();
@@ -2837,7 +2840,7 @@ impl EngineDriver {
         thinking_reserve: Option<(i32, i32)>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
-    ) -> Result<(Receiver<StepResult>, Option<Arc<LivePrefix>>, pace::Pacer), GenerationError> {
+    ) -> Result<VlSubmitResult, GenerationError> {
         let deadline = Instant::now() + timeout;
         let mut attempt = 0usize;
         let mut wait_err: Option<GenerationError> = None;
@@ -5994,7 +5997,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         let thinking_on = params.thinking_mode != 0;
         let mut cur_ids = prompt_ids;
         let mut gen_ids: Vec<i32> = Vec::with_capacity(max_lp_tokens);
-        let mut lp_entries: Vec<(i32, f32, Vec<(i32, f32)>)> = Vec::with_capacity(max_lp_tokens);
+        let mut lp_entries: Vec<LogprobEntry> = Vec::with_capacity(max_lp_tokens);
         let mut finish_reason = "length";
         let timeout = generation_timeout(stream);
         for _ in 0..max_lp_tokens {
