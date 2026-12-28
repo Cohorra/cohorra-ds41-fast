@@ -2,7 +2,7 @@
 
 Strictly lossless (`0-ULP`, `TVD = 0.0`, `BINV = 1`) TP=4 inference engine for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on 4× NVIDIA DGX Spark.
 
-**MIT / Apache-2.0** · [cohorra.com](https://cohorra.com) · [Cohorra Core](https://cohorra.com/core) · [X @Cohorra](https://x.com/Cohorra) · [Founder @zain_alzh](https://x.com/zain_alzh)
+**MIT / Apache-2.0** · [cohorra.com](https://cohorra.com) · [Cohorra Core](https://cohorra.com/core) · [Architecture Note](https://zainalzh.github.io/writing/gb10-roce-arm64-barriers.html) · [X @Cohorra](https://x.com/Cohorra) · [Founder @zain_alzh](https://x.com/zain_alzh)
 
 > **Built by Cohorra** — Built by **[Cohorra](https://cohorra.com)** to run our 24/7 local agent fleet with zero quantization drift alongside **[Cohorra Core](https://cohorra.com/core)** (our 222-market neural market model) and **[Cohorra Desk](https://app.cohorra.com)**. Building trading or quant agents? Try **[`@cohorra/mcp`](https://github.com/Cohorra/cohorra-mcp)** (free live sandbox).
 
